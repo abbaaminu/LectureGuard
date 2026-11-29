@@ -1,3 +1,4 @@
+import java.io.File
 import java.io.FileInputStream
 import java.util.Properties
 
@@ -11,6 +12,57 @@ val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("key.properties")
 if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+}
+
+// CI sets this on tag pushes (and tool/build_release_apks.sh passes it through)
+// so a publishable release can never be built with the debug key. A debug-signed
+// APK has a different signature from every uploaded build, which Android reports
+// as "App not installed as package appears to be invalid" when it is installed
+// over an existing release-signed copy.
+val requireReleaseSigning =
+    (System.getenv("LECTUREGUARD_REQUIRE_RELEASE_SIGNING")
+        ?: System.getenv("REQUIRE_RELEASE_SIGNING")
+        ?: "false").equals("true", ignoreCase = true)
+
+// storeFile in key.properties is resolved relative to android/app, the module
+// directory Gradle's file() uses here (see the README example).
+val releaseStoreFile: File? = if (keystorePropertiesFile.exists()) {
+    val requiredKeys = listOf("storePassword", "keyPassword", "keyAlias", "storeFile")
+    val missingKeys = requiredKeys.filter { keystoreProperties.getProperty(it).isNullOrBlank() }
+    if (missingKeys.isNotEmpty()) {
+        throw GradleException(
+            "android/key.properties is incomplete (missing: ${missingKeys.joinToString()}). " +
+                "Set storePassword, keyPassword, keyAlias and storeFile, or delete the file to " +
+                "fall back to a debug-signed local build.",
+        )
+    }
+    val storeFile = file(keystoreProperties.getProperty("storeFile"))
+    if (!storeFile.isFile || storeFile.length() == 0L) {
+        throw GradleException(
+            "android/key.properties points at ${storeFile.path}, which is missing or empty. " +
+                "Copy the upload keystore there (CI decodes ANDROID_KEYSTORE_BASE64 into " +
+                "android/app/upload-keystore.jks).",
+        )
+    }
+    storeFile
+} else {
+    if (requireReleaseSigning) {
+        throw GradleException(
+            "Release signing is required (REQUIRE_RELEASE_SIGNING=true) but android/key.properties " +
+                "is missing. Configure ANDROID_KEYSTORE_BASE64, ANDROID_STORE_PASSWORD, " +
+                "ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD, then decode them exactly as " +
+                ".github/workflows/flutter-ci.yml does before building a publishable APK.",
+        )
+    }
+    // Never ship this APK: a debug-signed release cannot update a release-signed
+    // install. Create android/key.properties (see the README) before publishing.
+    // Printed at quiet level so the message survives `flutter build`'s Gradle
+    // invocation.
+    println(
+        "WARNING: LectureGuard android/key.properties is missing; the release " +
+            "APK is signed with the debug key and must not be published.",
+    )
+    null
 }
 
 android {
@@ -43,10 +95,10 @@ android {
             enableV3Signing = true
         }
         create("release") {
-            if (keystorePropertiesFile.exists()) {
+            if (releaseStoreFile != null) {
                 keyAlias = keystoreProperties.getProperty("keyAlias")
                 keyPassword = keystoreProperties.getProperty("keyPassword")
-                storeFile = keystoreProperties.getProperty("storeFile")?.let { file(it) }
+                storeFile = releaseStoreFile
                 storePassword = keystoreProperties.getProperty("storePassword")
             }
             // Sign with every signature scheme the platform understands.
@@ -65,18 +117,9 @@ android {
 
     buildTypes {
         release {
-            signingConfig = if (keystorePropertiesFile.exists()) {
+            signingConfig = if (releaseStoreFile != null) {
                 signingConfigs.getByName("release")
             } else {
-                // Never ship this APK: a debug-signed release has a different
-                // signature from the Play upload key, so updates fail to install
-                // and the artifact cannot be uploaded. Create android/key.properties
-                // (see the README) before publishing. Printed at quiet level so
-                // the message survives `flutter build`'s `-q` Gradle invocation.
-                println(
-                    "WARNING: LectureGuard android/key.properties is missing; the release " +
-                        "APK is signed with the debug key and must not be published.",
-                )
                 signingConfigs.getByName("debug")
             }
             // R8 runs for every Flutter release build. The Flutter engine rules

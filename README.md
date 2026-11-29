@@ -261,19 +261,28 @@ cd flutter_app
 bash tool/build_release_apks.sh
 ```
 
-The script builds both the universal APK (`app-release.apk`) and the per-ABI
+The script produces exactly one artifact, the universal
+`build/app/outputs/flutter-apk/app-release.apk`, verifies it with `zipalign -c`
+and `apksigner verify`, prints the signer and writes
+`build/app/outputs/flutter-apk/SHA256SUMS.txt` for that one file. Split per-ABI
 APKs (`app-arm64-v8a-release.apk`, `app-armeabi-v7a-release.apk`,
-`app-x86_64-release.apk`), then verifies each file with `zipalign -c` and
-`apksigner verify`, prints the signer and writes
-`build/app/outputs/flutter-apk/SHA256SUMS.txt`. It fails the build when an APK
-is unsigned, misaligned or missing the v1 (JAR) signature — the checks that
-decide whether an OEM package installer accepts the file.
+`app-x86_64-release.apk`) are no longer built, and copies left in the output
+directory by an older `--split-per-abi` run are deleted: Flutter offsets their
+`versionCode` (2002/3002/4002 against 2 for the universal APK), so switching
+between them reads as a downgrade to Android and the install fails. The build
+also fails when the APK is unsigned, misaligned or missing the v1 (JAR)
+signature — the checks that decide whether an OEM package installer accepts the
+file.
 
-Re-check the APKs that are already built (seconds instead of a full build):
+Re-check the APK that is already built (seconds instead of a full build):
 
 ```powershell
 bash tool/build_release_apks.sh --verify-only
 ```
+
+Pass `--require-release-signing` (the CI workflow sets this automatically on
+`v*` tag pushes) to make a missing `android/key.properties`, an unreadable
+keystore or a debug-signed APK a hard build failure.
 
 `apksigner verify -v` only validates the v1 signature when the SDK range being
 checked includes an API level below 24, so pass `--min-sdk-version 21` when you
@@ -285,46 +294,50 @@ a truncated download cannot masquerade as a broken build:
 
 ```powershell
 # Phone connected over USB (debugging enabled, "File transfer" mode):
-adb install -r flutter_app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+adb install -r flutter_app/build/app/outputs/flutter-apk/app-release.apk
 # Otherwise: copy the APK over USB/Bluetooth/Drive and tap it in the file manager.
 ```
 
-`app-arm64-v8a-release.apk` covers essentially every phone from the last several
-years and is about a third of the universal size; use
-`app-armeabi-v7a-release.apk` only for older 32-bit devices and
-`app-x86_64-release.apk` for emulators. The universal `app-release.apk` runs on
-all three ABIs.
+The universal APK bundles the `arm64-v8a`, `armeabi-v7a` and `x86_64` native
+libraries, so it installs on every supported device. It is larger than a per-ABI
+build; leave roughly twice the APK size free on the phone.
 
 If Android still refuses the file:
 
-1. **"App not installed as package appears to be invalid"** — almost always a
-   truncated or re-compressed download. Compare checksums before installing:
+1. **"App not installed as package appears to be invalid"** — the file is
+   truncated/re-compressed by the transfer, or it is signed with a different key
+   from the build already on the phone. Compare checksums first:
    `sha256sum app-release.apk` on Linux/macOS,
    `Get-FileHash -Algorithm SHA256 app-release.apk` in PowerShell, against the
-   matching line in `SHA256SUMS.txt`.
+   matching line in `SHA256SUMS.txt`. If the download is intact, uninstall the
+   old copy once (below) and install again.
 2. **`INSTALL_FAILED_UPDATE_INCOMPATIBLE` / "App not installed" over an existing
    copy** — a LectureGuard build signed with a different key is already on the
-   device (an older debug-key sideload, for example). End any running session,
-   then `adb uninstall com.lectureguard.lecture_guard` and install again. Data
-   stored under the app id is removed with it.
-3. **`INSTALL_FAILED_INSUFFICIENT_STORAGE`** — the installer needs roughly twice
-   the APK size free; prefer the per-ABI APK and free space.
-4. **"Install unknown apps"** — grant that permission to the app you tap the file
+   device: an older debug-key sideload, or a build from before the upload key was
+   configured. End any running session, then remove it once:
+   `adb uninstall com.lectureguard.lecture_guard` (or Settings → Apps →
+   LectureGuard → Uninstall) and install `app-release.apk` again. Local data
+   under the app id is removed with it; synced rows stay in Supabase.
+3. **`INSTALL_FAILED_VERSION_DOWNGRADE`** — a per-ABI APK from an older
+   `--split-per-abi` build (`versionCode` 2002/3002/4002) is installed. Uninstall
+   it as in step 2, then install the universal APK.
+4. **`INSTALL_FAILED_INSUFFICIENT_STORAGE`** — the installer needs roughly twice
+   the APK size free; free space and retry.
+5. **"Install unknown apps"** — grant that permission to the app you tap the file
    in (Files/Downloads), and open the APK from the file manager rather than from
    an in-app browser preview, which often only offers a partial download.
-5. **Android version** — API 24 (Android 7.0) or newer is required; confirm with
+6. **Android version** — API 24 (Android 7.0) or newer is required; confirm with
    `aapt2 dump badging app-release.apk | grep sdkVersion`.
-6. **`INSTALL_FAILED_VERSION_DOWNGRADE`** — the per-ABI APKs carry a higher
-   `versionCode` than the universal one (Flutter offsets it per ABI: `2002` for
-   `app-arm64-v8a-release.apk` against `2` for `app-release.apk`), so installing
-   the universal file over a per-ABI install reads as a downgrade. Uninstall
-   first, then install the file you want.
 
 Release APKs are signed with the v1 (JAR), v2 and v3 schemes
 (`android/app/build.gradle.kts`); v4 is requested as well, but its `.idsig`
 companion is written next to the APK rather than inside it. Keep
 `enableV1Signing = true` so strict OEM package installers keep accepting the
-artifact.
+artifact. On a `v*` tag push the workflow decodes `ANDROID_KEYSTORE_BASE64` into
+`android/app/upload-keystore.jks`, writes `android/key.properties`, validates it
+with `keytool` and refuses to build or publish when the signing secrets are
+missing — so the released `app-release.apk` is always signed with the upload
+key.
 
 ## Optional web prototype
 
