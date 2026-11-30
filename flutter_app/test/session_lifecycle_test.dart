@@ -7,6 +7,8 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:lecture_guard/models/attendance_models.dart';
 import 'package:lecture_guard/providers/lecture_guard_providers.dart';
 import 'package:lecture_guard/services/biometric_service.dart';
+import 'package:lecture_guard/services/face_template_cache.dart';
+import 'package:lecture_guard/services/face_template_encryption_service.dart';
 import 'package:lecture_guard/services/local_database_service.dart';
 import 'package:lecture_guard/services/session_ids.dart';
 import 'package:lecture_guard/services/sync_engine_service.dart';
@@ -71,6 +73,9 @@ void main() {
     database = LocalDatabaseService(
       factory: databaseFactoryFfi,
       databasePath: inMemoryDatabasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: _MemoryFaceTemplateKeyStorage(),
+      ),
     );
     await database.database;
     await database.cacheLectureRoster(lecture, [studentOne, studentTwo]);
@@ -227,7 +232,7 @@ void main() {
     sync.dispose();
   });
 
-  test('blocks biometric check-in after the session has ended', () async {
+  test('blocks face check-in after the session has ended', () async {
     final sync = _OfflineSyncEngine(database);
     final notifier = LectureSessionNotifier(
       database,
@@ -239,10 +244,13 @@ void main() {
     await notifier.restoreActiveSession(lecture.teacherId);
     await notifier.endSession();
 
-    final result = await notifier.checkInStudentWithBiometrics(studentTwo);
+    final result = await notifier.checkInStudentWithFaceMatch(
+      student: studentTwo,
+      liveEmbedding: List<double>.filled(128, 0.1),
+    );
 
     expect(result.verified, isFalse);
-    expect(result.method, 'ended');
+    expect(result.failureCode, 'session_ended');
     final record = notifier.state.recordsByStudentId[studentTwo.id];
     expect(record?.status, AttendanceStatus.absent);
     expect(record?.biometricVerified, isFalse);
@@ -250,29 +258,206 @@ void main() {
     sync.dispose();
   });
 
-  test('device biometric check-in records a teacher device identity method',
+  test('face match check-in records the face identity method and score',
       () async {
     final sync = _OfflineSyncEngine(database);
     final notifier = LectureSessionNotifier(
       database,
-      _VerifiedDeviceCheckService(),
+      BiometricService(),
+      sync,
+      currentUserId: () => lecture.teacherId,
+    );
+    await notifier.initialization;
+    await notifier.restoreActiveSession(lecture.teacherId);
+    final liveEmbedding = List<double>.generate(
+      128,
+      (index) => index == 0 ? 1.0 : 0.0,
+    );
+    await database.saveFaceTemplate(
+      id: 'template-1',
+      studentId: studentTwo.id,
+      embedding: encodeFaceEmbedding(liveEmbedding),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: lecture.teacherId,
+    );
+    await notifier.refreshFaceTemplates();
+
+    final result = await notifier.checkInStudentWithFaceMatch(
+      student: studentTwo,
+      liveEmbedding: liveEmbedding,
+    );
+
+    expect(result.verified, isTrue);
+    final record = (await database.getSessionRecords(session.id))
+        .singleWhere((item) => item.studentId == studentTwo.id);
+    expect(record.identityMethod, 'face_match');
+    expect(record.biometricMethod, 'face_match');
+    expect(record.matchScore, closeTo(1, 1e-6));
+    expect(record.biometricVerified, isTrue);
+    expect(
+      record.toSupabasePayload()['identity_method'],
+      'face_match',
+    );
+    notifier.dispose();
+    sync.dispose();
+  });
+
+  test('face check-in rejects a student without an enrolled template',
+      () async {
+    final sync = _OfflineSyncEngine(database);
+    final notifier = LectureSessionNotifier(
+      database,
+      BiometricService(),
       sync,
       currentUserId: () => lecture.teacherId,
     );
     await notifier.initialization;
     await notifier.restoreActiveSession(lecture.teacherId);
 
-    final result = await notifier.checkInStudentWithBiometrics(studentTwo);
+    final result = await notifier.checkInStudentWithFaceMatch(
+      student: studentTwo,
+      liveEmbedding: List<double>.generate(
+        128,
+        (index) => index == 0 ? 1.0 : 0.0,
+      ),
+    );
 
-    expect(result.verified, isTrue);
+    expect(result.verified, isFalse);
+    expect(result.failureCode, 'not_enrolled');
+    expect(result.attemptsRemaining, 3);
+    expect(notifier.state.recordsByStudentId[studentTwo.id], isNull);
+    notifier.dispose();
+    sync.dispose();
+  });
+
+  test('failed face matches consume three attempts then enter cooldown',
+      () async {
+    final sync = _OfflineSyncEngine(database);
+    final notifier = LectureSessionNotifier(
+      database,
+      BiometricService(),
+      sync,
+      currentUserId: () => lecture.teacherId,
+    );
+    await notifier.initialization;
+    await notifier.restoreActiveSession(lecture.teacherId);
+    final templateEmbedding = List<double>.generate(
+      128,
+      (index) => index == 0 ? 1.0 : 0.0,
+    );
+    await database.saveFaceTemplate(
+      id: 'template-attempts',
+      studentId: studentTwo.id,
+      embedding: encodeFaceEmbedding(templateEmbedding),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: lecture.teacherId,
+    );
+    await notifier.refreshFaceTemplates();
+    final wrongEmbedding = List<double>.generate(
+      128,
+      (index) => index == 1 ? 1.0 : 0.0,
+    );
+
+    final attempts = <int>[];
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final result = await notifier.checkInStudentWithFaceMatch(
+        student: studentTwo,
+        liveEmbedding: wrongEmbedding,
+      );
+      expect(result.verified, isFalse);
+      expect(result.failureCode, 'no_match');
+      attempts.add(result.attemptsRemaining);
+    }
+
+    expect(attempts, [2, 1, 0]);
+    final locked = await notifier.checkInStudentWithFaceMatch(
+      student: studentTwo,
+      liveEmbedding: templateEmbedding,
+    );
+    expect(locked.verified, isFalse);
+    expect(locked.failureCode, 'cooldown');
+    expect(locked.cooldownRemaining, isNotNull);
+    expect(notifier.state.recordsByStudentId[studentTwo.id], isNull);
+    notifier.dispose();
+    sync.dispose();
+  });
+
+  test('quick scan identifies and checks in a unique face match', () async {
+    final sync = _OfflineSyncEngine(database);
+    final notifier = LectureSessionNotifier(
+      database,
+      BiometricService(),
+      sync,
+      currentUserId: () => lecture.teacherId,
+    );
+    await notifier.initialization;
+    await notifier.restoreActiveSession(lecture.teacherId);
+    final embedding = List<double>.generate(
+      128,
+      (index) => index == 0 ? 1.0 : 0.0,
+    );
+    await database.saveFaceTemplate(
+      id: 'template-quick-scan',
+      studentId: studentTwo.id,
+      embedding: encodeFaceEmbedding(embedding),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: lecture.teacherId,
+    );
+    await notifier.refreshFaceTemplates();
+
+    final result =
+        await notifier.identifyStudentByFace(liveEmbedding: embedding);
+
+    expect(result.student?.id, studentTwo.id);
+    expect(result.checkIn?.verified, isTrue);
+    expect(result.rejectionReason, isNull);
     final record = (await database.getSessionRecords(session.id))
         .singleWhere((item) => item.studentId == studentTwo.id);
-    expect(record.identityMethod, 'device_biometric');
-    expect(record.matchScore, isNull);
-    expect(
-      record.toSupabasePayload()['identity_method'],
-      'device_biometric',
+    expect(record.identityMethod, 'face_match');
+    notifier.dispose();
+    sync.dispose();
+  });
+
+  test('quick scan rejects an ambiguous match instead of guessing', () async {
+    final sync = _OfflineSyncEngine(database);
+    final notifier = LectureSessionNotifier(
+      database,
+      BiometricService(),
+      sync,
+      currentUserId: () => lecture.teacherId,
     );
+    await notifier.initialization;
+    await notifier.restoreActiveSession(lecture.teacherId);
+    final embedding = List<double>.generate(
+      128,
+      (index) => index == 0 ? 1.0 : 0.0,
+    );
+    final nearTie = List<double>.filled(128, 0);
+    nearTie[0] = 1;
+    nearTie[1] = 0.01;
+    await database.saveFaceTemplate(
+      id: 'template-ambiguous-one',
+      studentId: studentOne.id,
+      embedding: encodeFaceEmbedding(embedding),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: lecture.teacherId,
+    );
+    await database.saveFaceTemplate(
+      id: 'template-ambiguous-two',
+      studentId: studentTwo.id,
+      embedding: encodeFaceEmbedding(nearTie),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: lecture.teacherId,
+    );
+    await notifier.refreshFaceTemplates();
+
+    final result =
+        await notifier.identifyStudentByFace(liveEmbedding: embedding);
+
+    expect(result.student, isNull);
+    expect(result.checkIn, isNull);
+    expect(result.ambiguous, isTrue);
+    expect(result.rejectionReason, contains('too closely'));
     notifier.dispose();
     sync.dispose();
   });
@@ -467,6 +652,18 @@ void main() {
   });
 }
 
+class _MemoryFaceTemplateKeyStorage implements FaceTemplateKeyStorage {
+  String? value;
+
+  @override
+  Future<String?> readKey() async => value;
+
+  @override
+  Future<void> writeKey(String value) async {
+    this.value = value;
+  }
+}
+
 class _OfflineSyncEngine extends SyncEngineService {
   final LocalDatabaseService database;
   int syncCalls = 0;
@@ -523,16 +720,4 @@ class _CallbackSyncEngine extends SyncEngineService {
   }) {
     connectivityCallback = onConnectivityChanged;
   }
-}
-
-class _VerifiedDeviceCheckService extends BiometricService {
-  @override
-  Future<BiometricVerificationResult> verifyTeacherDevice({
-    required String studentName,
-    String action = 'check in',
-  }) async =>
-      const BiometricVerificationResult(
-        verified: true,
-        method: 'fingerprint',
-      );
 }

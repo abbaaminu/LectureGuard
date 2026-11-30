@@ -58,7 +58,7 @@ class BiometricService {
           verified: false,
           method: 'unavailable',
           errorMessage:
-              'No device biometric is enrolled. Use the lecturer PIN to check in the student.',
+              'No device biometric is enrolled. Use another authorised route.',
         );
       }
       final methodLabel = types.contains(BiometricType.face)
@@ -91,15 +91,14 @@ class BiometricService {
           verified: false,
           method: 'unavailable',
           errorMessage:
-              'The biometric sensor is locked. A teacher can check in the student with the lecturer PIN.',
+              'The biometric sensor is locked. Use another authorised route.',
         );
       } else if (e.code == auth_error.notEnrolled) {
         message = 'No device biometric enrolled.';
         return BiometricVerificationResult(
           verified: false,
           method: 'unavailable',
-          errorMessage:
-              '$message Use the lecturer PIN to check in the student.',
+          errorMessage: '$message Use another authorised route.',
         );
       }
       return BiometricVerificationResult(

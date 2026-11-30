@@ -233,7 +233,7 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
       builder: (context) => TeacherOverrideDialog(
         studentName: student.fullName,
         initialStatus: record?.status ?? AttendanceStatus.absent,
-        overridingDeviceCheckIn: record?.identityMethod == 'device_biometric',
+        overridingVerifiedCheckIn: record?.biometricVerified == true,
       ),
     );
     if (request == null) return;
@@ -247,6 +247,36 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Could not save attendance override: $error')),
+        );
+      }
+    }
+  }
+
+  Future<void> _setQuickScan(bool enabled) async {
+    try {
+      await ref
+          .read(lectureSessionProvider.notifier)
+          .setQuickScanEnabled(enabled);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not save quick scan setting: $error')),
+        );
+      }
+    }
+  }
+
+  Future<void> _setTeacherDeviceCheck(bool enabled) async {
+    try {
+      await ref
+          .read(lectureSessionProvider.notifier)
+          .setTeacherDeviceCheckOnExit(enabled);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not save Pass Mode exit setting: $error'),
+          ),
         );
       }
     }
@@ -326,229 +356,299 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
           ),
         ],
       ),
-      body: Column(
-        children: [
-          Container(
-            width: double.infinity,
-            margin: const EdgeInsets.all(16),
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: const Color(0xFFE2E8F0)),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (_loadingLectures)
-                  const LinearProgressIndicator()
-                else if (state.availableLectures.isEmpty &&
-                    state.activeLecture == null)
-                  Column(
+      body: LayoutBuilder(
+        builder: (context, constraints) => Column(
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: constraints.maxHeight * 0.65,
+              ),
+              child: SingleChildScrollView(
+                child: Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.all(16),
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (_loadError != null)
-                        Text(
-                          _loadError!,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.error,
-                          ),
-                        ),
-                      const Text(
-                        'No courses have been assigned to your account by an admin yet. Contact an admin to get courses assigned.',
-                      ),
-                      const SizedBox(height: 8),
-                      OutlinedButton.icon(
-                        onPressed: _loadingLectures ? null : _loadLectures,
-                        icon: const Icon(Icons.sync),
-                        label: const Text('Refresh / sync courses'),
-                      ),
-                    ],
-                  )
-                else
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Text(
-                        state.activeLecture == null
-                            ? 'No lecture selected'
-                            : '${state.activeLecture!.courseCode} · ${state.activeLecture!.title}',
-                        style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      OutlinedButton.icon(
-                        onPressed: hasActiveSession ? null : _chooseLecture,
-                        icon: const Icon(Icons.class_outlined),
-                        label: const Text('Choose lecture'),
-                      ),
-                      if (state.activeLecture != null)
-                        OutlinedButton.icon(
-                          onPressed: () => Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => ClassHistoryScreen(
-                                lecture: state.activeLecture!,
+                      if (_loadingLectures)
+                        const LinearProgressIndicator()
+                      else if (state.availableLectures.isEmpty &&
+                          state.activeLecture == null)
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (_loadError != null)
+                              Text(
+                                _loadError!,
+                                style: TextStyle(
+                                  color: Theme.of(context).colorScheme.error,
+                                ),
+                              ),
+                            const Text(
+                              'No courses have been assigned to your account by an admin yet. Contact an admin to get courses assigned.',
+                            ),
+                            const SizedBox(height: 8),
+                            OutlinedButton.icon(
+                              onPressed:
+                                  _loadingLectures ? null : _loadLectures,
+                              icon: const Icon(Icons.sync),
+                              label: const Text('Refresh / sync courses'),
+                            ),
+                          ],
+                        )
+                      else
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              state.activeLecture == null
+                                  ? 'No lecture selected'
+                                  : '${state.activeLecture!.courseCode} · ${state.activeLecture!.title}',
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
                               ),
                             ),
-                          ),
-                          icon: const Icon(Icons.history),
-                          label: const Text('Class history (offline)'),
-                        ),
-                      if (state.activeLecture != null)
-                        OutlinedButton.icon(
-                          onPressed: hasActiveSession
-                              ? null
-                              : () => _editTimetable(state.activeLecture!),
-                          icon: const Icon(Icons.edit_calendar_outlined),
-                          label: const Text('Update timetable'),
-                        ),
-                      if (state.activeLecture != null)
-                        Text(
-                          '${state.enrolledCount} students · '
-                          'Period ${state.activeLecture!.periodNumber} · '
-                          'Room ${state.activeLecture!.roomNumber} · '
-                          '${state.activeLecture!.academicTerm}',
-                        ),
-                      if (_loadError != null)
-                        Text(
-                          _loadError!,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.error,
-                          ),
-                        ),
-                      if (session != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 8),
-                          child: Text(
-                            session.endedAt == null
-                                ? 'Session active · ${session.sessionDate}'
-                                : 'Session ended · ${session.sessionDate}',
-                          ),
-                        ),
-                      if (_startValidationMessage != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 8),
-                          child: Text(
-                            _startValidationMessage!,
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.error,
+                            const SizedBox(height: 8),
+                            OutlinedButton.icon(
+                              onPressed:
+                                  hasActiveSession ? null : _chooseLecture,
+                              icon: const Icon(Icons.class_outlined),
+                              label: const Text('Choose lecture'),
                             ),
-                          ),
-                        ),
-                      if (_launchValidationMessage != null && hasActiveSession)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 8),
-                          child: Text(
-                            _launchValidationMessage!,
-                            style: TextStyle(
-                              color: Theme.of(context).colorScheme.error,
+                            if (state.activeLecture != null)
+                              OutlinedButton.icon(
+                                onPressed: () => Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) => ClassHistoryScreen(
+                                      lecture: state.activeLecture!,
+                                    ),
+                                  ),
+                                ),
+                                icon: const Icon(Icons.history),
+                                label: const Text('Class history (offline)'),
+                              ),
+                            if (state.activeLecture != null)
+                              OutlinedButton.icon(
+                                onPressed: hasActiveSession
+                                    ? null
+                                    : () =>
+                                        _editTimetable(state.activeLecture!),
+                                icon: const Icon(Icons.edit_calendar_outlined),
+                                label: const Text('Update timetable'),
+                              ),
+                            if (state.activeLecture != null)
+                              Text(
+                                '${state.enrolledCount} students · '
+                                'Period ${state.activeLecture!.periodNumber} · '
+                                'Room ${state.activeLecture!.roomNumber} · '
+                                '${state.activeLecture!.academicTerm}',
+                              ),
+                            if (_loadError != null)
+                              Text(
+                                _loadError!,
+                                style: TextStyle(
+                                  color: Theme.of(context).colorScheme.error,
+                                ),
+                              ),
+                            if (session != null)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 8),
+                                child: Text(
+                                  session.endedAt == null
+                                      ? 'Session active · ${session.sessionDate}'
+                                      : 'Session ended · ${session.sessionDate}',
+                                ),
+                              ),
+                            if (_startValidationMessage != null)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 8),
+                                child: Text(
+                                  _startValidationMessage!,
+                                  style: TextStyle(
+                                    color: Theme.of(context).colorScheme.error,
+                                  ),
+                                ),
+                              ),
+                            if (_launchValidationMessage != null &&
+                                hasActiveSession)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 8),
+                                child: Text(
+                                  _launchValidationMessage!,
+                                  style: TextStyle(
+                                    color: Theme.of(context).colorScheme.error,
+                                  ),
+                                ),
+                              ),
+                            const SizedBox(height: 12),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                FilledButton(
+                                  onPressed: _startingSession ||
+                                          _checkingValidation ||
+                                          _startValidationMessage != null ||
+                                          hasActiveSession
+                                      ? null
+                                      : _startSession,
+                                  child: _startingSession
+                                      ? const SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                      : const Text('Start Session'),
+                                ),
+                                FilledButton.tonalIcon(
+                                  onPressed: hasActiveSession &&
+                                          !_checkingValidation &&
+                                          _launchValidationMessage == null
+                                      ? _launchPassMode
+                                      : null,
+                                  icon: const Icon(Icons.phonelink_lock),
+                                  label: const Text('Launch Pass Mode'),
+                                ),
+                                OutlinedButton(
+                                  onPressed:
+                                      hasActiveSession ? _endSession : null,
+                                  child: const Text('End Session'),
+                                ),
+                              ],
                             ),
-                          ),
+                          ],
                         ),
                       const SizedBox(height: 12),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
+                      Text(
+                        'Enrolled: ${state.enrolledCount}  |  Checked In: ${state.checkedInCount}  |  Absent: ${state.absentCount}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 15,
+                        ),
+                      ),
+                      if (state.faceTemplateError != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text(
+                            state.faceTemplateError!,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        )
+                      else if (state.activeLecture != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text(
+                            'Face templates: ${state.faceTemplateCount} ready'
+                            '${state.unreadableFaceTemplateCount > 0 ? ' · ${state.unreadableFaceTemplateCount} unreadable' : ''}',
+                            style: TextStyle(
+                              color: state.unreadableFaceTemplateCount > 0
+                                  ? const Color(0xFF92400E)
+                                  : const Color(0xFF475569),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      Material(
+                        type: MaterialType.transparency,
+                        child: SwitchListTile(
+                          key: const Key('teacher-quick-scan-switch'),
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          title: const Text('Face quick scan in Pass Mode'),
+                          subtitle: const Text(
+                            'Let the invigilator scan a face and auto-match the roster.',
+                          ),
+                          value: state.quickScanEnabled,
+                          onChanged: _setQuickScan,
+                        ),
+                      ),
+                      Material(
+                        type: MaterialType.transparency,
+                        child: SwitchListTile(
+                          key: const Key('teacher-exit-device-check-switch'),
+                          contentPadding: EdgeInsets.zero,
+                          dense: true,
+                          title: const Text(
+                              'Teacher device check on Pass Mode exit'),
+                          subtitle: const Text(
+                            'Ask for the device biometric before the admin exit PIN.',
+                          ),
+                          value: state.teacherDeviceCheckOnExit,
+                          onChanged: _setTeacherDeviceCheck,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            Expanded(
+              child: ListView.builder(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                itemExtent: 88,
+                itemCount: state.roster.length,
+                itemBuilder: (context, idx) {
+                  final student = state.roster[idx];
+                  final record = state.recordsByStudentId[student.id];
+                  final status = record?.status ?? AttendanceStatus.absent;
+                  final identityLabel = switch (record?.identityMethod) {
+                    'face_match' => 'Face match',
+                    'device_biometric' => 'Teacher device check',
+                    'teacher_pin_override' => 'Teacher PIN override',
+                    'manual' => 'Manual',
+                    _ => 'Pending / Manual',
+                  };
+
+                  return Container(
+                    decoration: const BoxDecoration(
+                      color: Colors.white,
+                      border: Border(
+                        bottom: BorderSide(color: Color(0xFFE2E8F0)),
+                      ),
+                    ),
+                    child: ListTile(
+                      title: Text(student.fullName),
+                      subtitle: Text(
+                        '${student.studentCode} · $identityLabel · '
+                        '${student.faceEnrolledAt == null ? 'Not enrolled' : 'Face enrolled'}',
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          FilledButton(
-                            onPressed: _startingSession ||
-                                    _checkingValidation ||
-                                    _startValidationMessage != null ||
-                                    hasActiveSession
-                                ? null
-                                : _startSession,
-                            child: _startingSession
-                                ? const SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Text('Start Session'),
-                          ),
-                          FilledButton.tonalIcon(
-                            onPressed: hasActiveSession &&
-                                    !_checkingValidation &&
-                                    _launchValidationMessage == null
-                                ? _launchPassMode
+                          Text(status.name.toUpperCase()),
+                          IconButton(
+                            onPressed: hasActiveSession
+                                ? () => _overrideStatus(
+                                      student: student,
+                                      record: record,
+                                    )
                                 : null,
-                            icon: const Icon(Icons.phonelink_lock),
-                            label: const Text('Launch Pass Mode'),
-                          ),
-                          OutlinedButton(
-                            onPressed: hasActiveSession ? _endSession : null,
-                            child: const Text('End Session'),
+                            icon: const Icon(Icons.edit_outlined),
+                            tooltip: 'Override ${student.fullName} attendance',
                           ),
                         ],
                       ),
-                    ],
-                  ),
-                const SizedBox(height: 12),
-                Text(
-                  'Enrolled: ${state.enrolledCount}  |  Checked In: ${state.checkedInCount}  |  Absent: ${state.absentCount}',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w700,
-                    fontSize: 15,
-                  ),
-                ),
-              ],
+                    ),
+                  );
+                },
+              ),
             ),
-          ),
-          Expanded(
-            child: ListView.builder(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              itemExtent: 88,
-              itemCount: state.roster.length,
-              itemBuilder: (context, idx) {
-                final student = state.roster[idx];
-                final record = state.recordsByStudentId[student.id];
-                final status = record?.status ?? AttendanceStatus.absent;
-                final identityLabel = switch (record?.identityMethod) {
-                  'face_match' => 'Face match',
-                  'device_biometric' => 'Teacher device check',
-                  'teacher_pin_override' => 'Teacher PIN override',
-                  'manual' => 'Manual',
-                  _ => 'Pending / Manual',
-                };
-
-                return Container(
-                  decoration: const BoxDecoration(
-                    color: Colors.white,
-                    border: Border(
-                      bottom: BorderSide(color: Color(0xFFE2E8F0)),
-                    ),
-                  ),
-                  child: ListTile(
-                    title: Text(student.fullName),
-                    subtitle: Text(
-                      '${student.studentCode} · $identityLabel · '
-                      '${student.faceEnrolledAt == null ? 'Not enrolled' : 'Face enrolled'}',
-                    ),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(status.name.toUpperCase()),
-                        IconButton(
-                          onPressed: hasActiveSession
-                              ? () => _overrideStatus(
-                                    student: student,
-                                    record: record,
-                                  )
-                              : null,
-                          icon: const Icon(Icons.edit_outlined),
-                          tooltip: 'Override ${student.fullName} attendance',
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

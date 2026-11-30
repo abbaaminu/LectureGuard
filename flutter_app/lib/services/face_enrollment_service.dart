@@ -10,7 +10,7 @@ import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:image/image.dart' as img;
 
-const faceEmbeddingModelVersion = 'opencv-sface-2021dec-128-fp32';
+export 'face_template_cache.dart' show faceEmbeddingModelVersion;
 
 class FaceQualityMetrics {
   final int faceCount;
@@ -315,6 +315,13 @@ class SFaceOnnxEmbeddingEngine implements FaceEmbeddingEngine {
   @override
   Future<List<double>> embed(img.Image alignedFace) async {
     final session = await _load();
+    // OpenCV Zoo's FaceRecognizerSF::feature() runs
+    // blobFromImage(image, scale=1, size=112x112, mean=0, swapRB=true).
+    // OpenCV supplies a BGR image, so swapRB leaves the network expecting RGB
+    // in [0, 255] with no mean subtraction. `alignedFace` is already RGB, so
+    // feed R, G, B in that order without scaling.
+    // Keep this in sync with
+    // https://github.com/opencv/opencv/blob/4.x/modules/objdetect/src/face_recognize.cpp
     final input = Float32List(3 * 112 * 112);
     for (var y = 0; y < 112; y++) {
       for (var x = 0; x < 112; x++) {
@@ -439,12 +446,17 @@ class FaceEnrollmentProcessor {
   }
 
   List<ui.Offset> _alignmentPoints(FaceObservation face) {
+    // ML Kit documents LEFT/RIGHT from the subject's perspective, while the
+    // OpenCV SFace target below is ordered image-left first. Camera analysis
+    // buffers are not mirrored (only the on-screen preview may be), so the
+    // subject's right eye/mouth corner is on the image-left and maps to the
+    // first target pair.
     const required = [
-      FaceLandmarkType.leftEye,
       FaceLandmarkType.rightEye,
+      FaceLandmarkType.leftEye,
       FaceLandmarkType.noseBase,
-      FaceLandmarkType.leftMouth,
       FaceLandmarkType.rightMouth,
+      FaceLandmarkType.leftMouth,
     ];
     final points = <ui.Offset>[];
     for (final type in required) {
@@ -670,79 +682,11 @@ class CameraFaceEnrollmentCapture implements FaceEnrollmentCapture {
   }
 
   FaceEnrollmentFrame _frameFromCameraImage(CameraImage cameraImage) {
-    final width = cameraImage.width;
-    final height = cameraImage.height;
-    final rgb = Uint8List(width * height * 3);
-    if (cameraImage.format.group == ImageFormatGroup.bgra8888 &&
-        cameraImage.planes.isNotEmpty) {
-      final plane = cameraImage.planes.first;
-      for (var y = 0; y < height; y++) {
-        for (var x = 0; x < width; x++) {
-          final input = y * plane.bytesPerRow + x * 4;
-          final output = (y * width + x) * 3;
-          rgb[output] = plane.bytes[input + 2];
-          rgb[output + 1] = plane.bytes[input + 1];
-          rgb[output + 2] = plane.bytes[input];
-        }
-      }
-    } else if (cameraImage.format.group == ImageFormatGroup.yuv420 &&
-        cameraImage.planes.length >= 3) {
-      final yPlane = cameraImage.planes[0];
-      final uPlane = cameraImage.planes[1];
-      final vPlane = cameraImage.planes[2];
-      for (var y = 0; y < height; y++) {
-        for (var x = 0; x < width; x++) {
-          final yValue = yPlane.bytes[y * yPlane.bytesPerRow + x];
-          final uvX = x ~/ 2;
-          final uvY = y ~/ 2;
-          final u = uPlane.bytes[
-              uvY * uPlane.bytesPerRow + uvX * (uPlane.bytesPerPixel ?? 1)];
-          final v = vPlane.bytes[
-              uvY * vPlane.bytesPerRow + uvX * (vPlane.bytesPerPixel ?? 1)];
-          final c = math.max(0, yValue - 16);
-          final d = u - 128;
-          final e = v - 128;
-          final output = (y * width + x) * 3;
-          rgb[output] = _clampByte((298 * c + 409 * e + 128) >> 8);
-          rgb[output + 1] =
-              _clampByte((298 * c - 100 * d - 208 * e + 128) >> 8);
-          rgb[output + 2] = _clampByte((298 * c + 516 * d + 128) >> 8);
-        }
-      }
-    } else {
-      rgb.fillRange(0, rgb.length, 0);
-      throw StateError('The camera returned an unsupported image format.');
-    }
-    final orientation = _controller?.description.sensorOrientation ?? 0;
-    if (orientation == 0) {
-      return FaceEnrollmentFrame(width: width, height: height, rgbBytes: rgb);
-    }
-    final source = img.Image.fromBytes(
-      width: width,
-      height: height,
-      bytes: rgb.buffer,
-      numChannels: 3,
-      order: img.ChannelOrder.rgb,
-    );
-    final rotated = img.copyRotate(source, angle: orientation);
-    final result = Uint8List.fromList(
-      rotated.getBytes(order: img.ChannelOrder.rgb),
-    );
-    rgb.fillRange(0, rgb.length, 0);
-    source.data
-        ?.toUint8List()
-        .fillRange(0, source.data!.toUint8List().length, 0);
-    rotated.data
-        ?.toUint8List()
-        .fillRange(0, rotated.data!.toUint8List().length, 0);
-    return FaceEnrollmentFrame(
-      width: rotated.width,
-      height: rotated.height,
-      rgbBytes: result,
+    return decodeCameraImage(
+      cameraImage,
+      sensorOrientation: _controller?.description.sensorOrientation ?? 0,
     );
   }
-
-  int _clampByte(int value) => value.clamp(0, 255).toInt();
 
   @override
   Future<void> close() async {
@@ -764,3 +708,80 @@ class CameraFaceEnrollmentCapture implements FaceEnrollmentCapture {
     await processor.embedder.close();
   }
 }
+
+/// Converts a camera stream image into tightly packed RGB and applies the
+/// sensor rotation. Shared by enrollment and Pass Mode verification so both
+/// paths feed the detector identical pixels.
+FaceEnrollmentFrame decodeCameraImage(
+  CameraImage cameraImage, {
+  required int sensorOrientation,
+}) {
+  final width = cameraImage.width;
+  final height = cameraImage.height;
+  final rgb = Uint8List(width * height * 3);
+  if (cameraImage.format.group == ImageFormatGroup.bgra8888 &&
+      cameraImage.planes.isNotEmpty) {
+    final plane = cameraImage.planes.first;
+    for (var y = 0; y < height; y++) {
+      for (var x = 0; x < width; x++) {
+        final input = y * plane.bytesPerRow + x * 4;
+        final output = (y * width + x) * 3;
+        rgb[output] = plane.bytes[input + 2];
+        rgb[output + 1] = plane.bytes[input + 1];
+        rgb[output + 2] = plane.bytes[input];
+      }
+    }
+  } else if (cameraImage.format.group == ImageFormatGroup.yuv420 &&
+      cameraImage.planes.length >= 3) {
+    final yPlane = cameraImage.planes[0];
+    final uPlane = cameraImage.planes[1];
+    final vPlane = cameraImage.planes[2];
+    for (var y = 0; y < height; y++) {
+      for (var x = 0; x < width; x++) {
+        final yValue = yPlane.bytes[y * yPlane.bytesPerRow + x];
+        final uvX = x ~/ 2;
+        final uvY = y ~/ 2;
+        final u = uPlane.bytes[
+            uvY * uPlane.bytesPerRow + uvX * (uPlane.bytesPerPixel ?? 1)];
+        final v = vPlane.bytes[
+            uvY * vPlane.bytesPerRow + uvX * (vPlane.bytesPerPixel ?? 1)];
+        final c = math.max(0, yValue - 16);
+        final d = u - 128;
+        final e = v - 128;
+        final output = (y * width + x) * 3;
+        rgb[output] = _clampByte((298 * c + 409 * e + 128) >> 8);
+        rgb[output + 1] = _clampByte((298 * c - 100 * d - 208 * e + 128) >> 8);
+        rgb[output + 2] = _clampByte((298 * c + 516 * d + 128) >> 8);
+      }
+    }
+  } else {
+    rgb.fillRange(0, rgb.length, 0);
+    throw StateError('The camera returned an unsupported image format.');
+  }
+  if (sensorOrientation == 0) {
+    return FaceEnrollmentFrame(width: width, height: height, rgbBytes: rgb);
+  }
+  final source = img.Image.fromBytes(
+    width: width,
+    height: height,
+    bytes: rgb.buffer,
+    numChannels: 3,
+    order: img.ChannelOrder.rgb,
+  );
+  final rotated = img.copyRotate(source, angle: sensorOrientation);
+  final result = Uint8List.fromList(
+    rotated.getBytes(order: img.ChannelOrder.rgb),
+  );
+  rgb.fillRange(0, rgb.length, 0);
+  source.data?.toUint8List().fillRange(0, source.data!.toUint8List().length, 0);
+  rotated.data
+      ?.toUint8List()
+      .fillRange(0, rotated.data!.toUint8List().length, 0);
+  return FaceEnrollmentFrame(
+    width: rotated.width,
+    height: rotated.height,
+    rgbBytes: result,
+  );
+}
+
+int _clampByte(int value) => value.clamp(0, 255).toInt();

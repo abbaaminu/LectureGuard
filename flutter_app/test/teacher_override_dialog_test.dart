@@ -18,7 +18,7 @@ void main() {
                   builder: (_) => const TeacherOverrideDialog(
                     studentName: 'Amina Bello',
                     initialStatus: AttendanceStatus.present,
-                    overridingDeviceCheckIn: false,
+                    overridingVerifiedCheckIn: false,
                   ),
                 );
               },
@@ -45,7 +45,7 @@ void main() {
     expect(result?.reason, 'Medical leave');
   });
 
-  testWidgets('biometric check-in overrides require a reason', (tester) async {
+  testWidgets('verified check-in overrides require a reason', (tester) async {
     TeacherOverrideRequest? result;
     await tester.pumpWidget(
       MaterialApp(
@@ -58,7 +58,7 @@ void main() {
                   builder: (_) => const TeacherOverrideDialog(
                     studentName: 'Amina Bello',
                     initialStatus: AttendanceStatus.present,
-                    overridingDeviceCheckIn: true,
+                    overridingVerifiedCheckIn: true,
                   ),
                 );
               },
@@ -95,7 +95,7 @@ void main() {
                   builder: (_) => const TeacherOverrideDialog(
                     studentName: 'Amina Bello',
                     initialStatus: AttendanceStatus.present,
-                    overridingDeviceCheckIn: false,
+                    overridingVerifiedCheckIn: false,
                   ),
                 );
               },

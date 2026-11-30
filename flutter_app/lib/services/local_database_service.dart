@@ -3,12 +3,14 @@ import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 import '../models/attendance_models.dart';
 import 'face_template_encryption_service.dart';
+import 'face_template_cache.dart';
+import 'face_verification_config.dart';
 import 'student_roster.dart';
 import 'session_ids.dart';
 
 class LocalDatabaseService {
   static const _dbName = 'lecture_guard_v1.db';
-  static const _dbVersion = 12;
+  static const _dbVersion = 13;
 
   final DatabaseFactory _databaseFactory;
   final String? _databasePath;
@@ -385,6 +387,7 @@ class LocalDatabaseService {
             'id': 1,
             'excused_counts_as_attended': 0,
           });
+          await _createPassModeSettingsTable(db);
 
           await db.execute(
             'CREATE INDEX idx_students_alpha ON students(last_name COLLATE NOCASE, first_name COLLATE NOCASE);',
@@ -621,6 +624,9 @@ class LocalDatabaseService {
           if (oldVersion < 12) {
             await _createPendingFaceIdentitySyncTable(db);
           }
+          if (oldVersion < 13) {
+            await _createPassModeSettingsTable(db);
+          }
         },
       ),
     );
@@ -677,6 +683,23 @@ class LocalDatabaseService {
     ''');
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_pending_face_identity_created ON pending_face_identity_sync(created_at);',
+    );
+  }
+
+  /// Device-local Pass Mode policy. Quick scan and the teacher device gate are
+  /// intentionally not school-wide cloud settings.
+  Future<void> _createPassModeSettingsTable(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS pass_mode_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        quick_scan_enabled INTEGER NOT NULL DEFAULT 0,
+        teacher_device_check_on_exit INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+    await db.insert(
+      'pass_mode_settings',
+      const PassModeSettings().toSqliteMap(),
+      conflictAlgorithm: ConflictAlgorithm.ignore,
     );
   }
 
@@ -811,6 +834,68 @@ class LocalDatabaseService {
         nonce: template.encryptionNonce,
         mac: template.encryptionMac,
       ),
+    );
+  }
+
+  /// Loads and decrypts the active current-model template for each roster
+  /// student. Used once when Pass Mode starts; the caller keeps the result only
+  /// in memory for that session.
+  ///
+  /// A single unreadable template must not make the whole roster unusable, so
+  /// decryption failures are counted and skipped. The newest active template
+  /// wins if stale duplicate rows exist.
+  Future<FaceTemplateLoadResult> getFaceTemplateEmbeddingsForStudents(
+    List<String> studentIds,
+  ) async {
+    if (studentIds.isEmpty) return FaceTemplateLoadResult.empty;
+
+    final db = await database;
+    final rows = <Map<String, Object?>>[];
+    const chunkSize = 400;
+    for (var start = 0; start < studentIds.length; start += chunkSize) {
+      final end = start + chunkSize < studentIds.length
+          ? start + chunkSize
+          : studentIds.length;
+      final chunk = studentIds.sublist(start, end);
+      final placeholders = List<String>.filled(chunk.length, '?').join(', ');
+      rows.addAll(await db.query(
+        'face_templates',
+        where:
+            'revoked_at IS NULL AND model_version = ? AND student_id IN ($placeholders)',
+        whereArgs: [faceEmbeddingModelVersion, ...chunk],
+        orderBy: 'created_at DESC',
+      ));
+    }
+
+    final templates = <StudentFaceTemplate>[];
+    final seenStudents = <String>{};
+    var unreadableCount = 0;
+    for (final row in rows) {
+      final template = FaceTemplate.fromMap(row);
+      if (!seenStudents.add(template.studentId)) continue;
+      try {
+        final bytes = await _faceTemplateEncryption.decrypt(
+          EncryptedFaceEmbedding(
+            ciphertext: template.encryptedEmbedding,
+            nonce: template.encryptionNonce,
+            mac: template.encryptionMac,
+          ),
+        );
+        final embedding = normalizeFaceEmbedding(decodeFaceEmbedding(bytes));
+        templates.add(StudentFaceTemplate(
+          id: template.id,
+          studentId: template.studentId,
+          modelVersion: template.modelVersion,
+          embedding: embedding,
+          createdAt: template.createdAt,
+        ));
+      } catch (_) {
+        unreadableCount += 1;
+      }
+    }
+    return FaceTemplateLoadResult(
+      templates: templates,
+      unreadableCount: unreadableCount,
     );
   }
 
@@ -1361,6 +1446,24 @@ class LocalDatabaseService {
     final db = await database;
     await db.insert(
       'school_settings',
+      settings.toSqliteMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<PassModeSettings> getPassModeSettings() async {
+    final rows = await (await database).query(
+      'pass_mode_settings',
+      where: 'id = 1',
+      limit: 1,
+    );
+    if (rows.isEmpty) return const PassModeSettings();
+    return PassModeSettings.fromMap(rows.first);
+  }
+
+  Future<void> savePassModeSettings(PassModeSettings settings) async {
+    await (await database).insert(
+      'pass_mode_settings',
       settings.toSqliteMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );

@@ -1,8 +1,11 @@
+import 'dart:typed_data';
+
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lecture_guard/models/attendance_models.dart';
 import 'package:lecture_guard/services/local_database_service.dart';
+import 'package:lecture_guard/services/face_template_cache.dart';
 import 'package:lecture_guard/services/face_template_encryption_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -139,7 +142,7 @@ void main() {
     });
 
     final db = await service.database;
-    expect(await db.getVersion(), 12);
+    expect(await db.getVersion(), 13);
     final studentColumns = await db.rawQuery('PRAGMA table_info(students);');
     final studentColumnNames =
         studentColumns.map((column) => column['name']).toList();
@@ -176,6 +179,14 @@ void main() {
       "AND name = 'student_biometric_consents';",
     );
     expect(consentTables, hasLength(1));
+    final passModeTables = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table' "
+      "AND name = 'pass_mode_settings';",
+    );
+    expect(passModeTables, hasLength(1));
+    final passModeSettings = await service.getPassModeSettings();
+    expect(passModeSettings.quickScanEnabled, isFalse);
+    expect(passModeSettings.teacherDeviceCheckOnExit, isFalse);
   });
 
   test('face embeddings are AES-GCM encrypted before SQLite persistence',
@@ -326,6 +337,80 @@ void main() {
       operations.map((operation) => operation['operation']),
       ['revoke', 'template'],
     );
+  });
+
+  test('bulk face template loading decrypts current templates only', () async {
+    final service = LocalDatabaseService(
+      factory: databaseFactoryFfi,
+      databasePath: inMemoryDatabasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: _MemoryFaceTemplateKeyStorage(),
+      ),
+    );
+    addTearDown(service.close);
+    final db = await service.database;
+    const studentIds = ['student-a', 'student-b', 'student-c', 'student-old'];
+    for (final studentId in studentIds) {
+      await db.insert('students', {
+        'id': studentId,
+        'student_code': studentId.toUpperCase(),
+        'first_name': 'Face',
+        'last_name': studentId,
+      });
+    }
+    final embeddingA = List<double>.generate(
+      128,
+      (index) => index == 0 ? 1 : 0,
+    );
+    final embeddingB = List<double>.generate(
+      128,
+      (index) => index == 1 ? 1 : 0,
+    );
+    await service.saveFaceTemplate(
+      id: 'template-a',
+      studentId: 'student-a',
+      embedding: encodeFaceEmbedding(embeddingA),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: 'teacher-1',
+    );
+    await service.saveFaceTemplate(
+      id: 'template-b',
+      studentId: 'student-b',
+      embedding: encodeFaceEmbedding(embeddingB),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: 'teacher-1',
+    );
+    await service.saveFaceTemplate(
+      id: 'template-old-model',
+      studentId: 'student-old',
+      embedding: encodeFaceEmbedding(embeddingA),
+      modelVersion: 'previous-model',
+      createdBy: 'teacher-1',
+    );
+    await db.insert('face_templates', {
+      'id': 'template-corrupt',
+      'student_id': 'student-c',
+      'encrypted_embedding': Uint8List.fromList([1, 2, 3]),
+      'encryption_nonce': Uint8List(12),
+      'encryption_mac': Uint8List(16),
+      'model_version': faceEmbeddingModelVersion,
+      'created_by': 'teacher-1',
+      'created_at': DateTime.now().toUtc().toIso8601String(),
+    });
+
+    final result =
+        await service.getFaceTemplateEmbeddingsForStudents(studentIds);
+
+    expect(result.templates, hasLength(2));
+    expect(result.unreadableCount, 1);
+    expect(
+      result.templates.map((template) => template.studentId),
+      containsAll(['student-a', 'student-b']),
+    );
+    final templateA = result.templates
+        .singleWhere((template) => template.studentId == 'student-a');
+    expect(templateA.modelVersion, faceEmbeddingModelVersion);
+    expect(templateA.embedding, embeddingA);
   });
 }
 

@@ -11,13 +11,13 @@ class TeacherOverrideRequest {
 class TeacherOverrideDialog extends StatefulWidget {
   final String studentName;
   final AttendanceStatus initialStatus;
-  final bool overridingDeviceCheckIn;
+  final bool overridingVerifiedCheckIn;
 
   const TeacherOverrideDialog({
     super.key,
     required this.studentName,
     required this.initialStatus,
-    required this.overridingDeviceCheckIn,
+    required this.overridingVerifiedCheckIn,
   });
 
   @override
@@ -32,7 +32,7 @@ class _TeacherOverrideDialogState extends State<TeacherOverrideDialog> {
   bool get _requiresReason =>
       _status == AttendanceStatus.excused ||
       _status == AttendanceStatus.absent ||
-      widget.overridingDeviceCheckIn;
+      widget.overridingVerifiedCheckIn;
 
   @override
   void dispose() {

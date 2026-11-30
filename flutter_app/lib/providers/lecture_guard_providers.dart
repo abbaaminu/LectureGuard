@@ -6,6 +6,9 @@ import 'package:uuid/uuid.dart';
 import '../models/attendance_models.dart';
 import '../services/auth_service.dart';
 import '../services/biometric_service.dart';
+import '../services/face_matching_service.dart';
+import '../services/face_template_cache.dart';
+import '../services/face_verification_config.dart';
 import '../services/local_database_service.dart';
 import '../services/pin_security_service.dart';
 import '../services/session_ids.dart';
@@ -56,6 +59,11 @@ class SessionState {
   final SyncProgress? syncProgress;
   final bool excusedCountsAsAttended;
   final String? schoolSettingsError;
+  final bool quickScanEnabled;
+  final bool teacherDeviceCheckOnExit;
+  final int faceTemplateCount;
+  final int unreadableFaceTemplateCount;
+  final String? faceTemplateError;
 
   const SessionState({
     this.activeLecture,
@@ -70,6 +78,11 @@ class SessionState {
     this.syncProgress,
     this.excusedCountsAsAttended = false,
     this.schoolSettingsError,
+    this.quickScanEnabled = false,
+    this.teacherDeviceCheckOnExit = false,
+    this.faceTemplateCount = 0,
+    this.unreadableFaceTemplateCount = 0,
+    this.faceTemplateError,
   });
 
   int get enrolledCount => roster.length;
@@ -99,8 +112,14 @@ class SessionState {
     SyncProgress? syncProgress,
     bool? excusedCountsAsAttended,
     String? schoolSettingsError,
+    bool? quickScanEnabled,
+    bool? teacherDeviceCheckOnExit,
+    int? faceTemplateCount,
+    int? unreadableFaceTemplateCount,
+    String? faceTemplateError,
     bool clearSyncProgress = false,
     bool clearSchoolSettingsError = false,
+    bool clearFaceTemplateError = false,
     bool clearActiveLecture = false,
     bool clearActiveSession = false,
     bool clearRoster = false,
@@ -127,7 +146,37 @@ class SessionState {
         schoolSettingsError: clearSchoolSettingsError
             ? null
             : (schoolSettingsError ?? this.schoolSettingsError),
+        quickScanEnabled: quickScanEnabled ?? this.quickScanEnabled,
+        teacherDeviceCheckOnExit:
+            teacherDeviceCheckOnExit ?? this.teacherDeviceCheckOnExit,
+        faceTemplateCount: faceTemplateCount ?? this.faceTemplateCount,
+        unreadableFaceTemplateCount:
+            unreadableFaceTemplateCount ?? this.unreadableFaceTemplateCount,
+        faceTemplateError: clearFaceTemplateError
+            ? null
+            : (faceTemplateError ?? this.faceTemplateError),
       );
+}
+
+/// Quick-scan outcome including the student resolved from the roster.
+class FaceQuickScanResult {
+  final FaceIdentification? identification;
+  final Student? student;
+  final FaceCheckInResult? checkIn;
+  final String? rejectionReason;
+
+  const FaceQuickScanResult({
+    this.identification,
+    this.student,
+    this.checkIn,
+    this.rejectionReason,
+  });
+
+  bool get recognized => checkIn != null;
+
+  bool get ambiguous =>
+      rejectionReason != null &&
+      rejectionReason!.toLowerCase().contains('too closely');
 }
 
 class LectureSessionNotifier extends StateNotifier<SessionState> {
@@ -136,16 +185,30 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
   final SyncEngineService _syncEngine;
   final String? Function() _currentUserId;
   final _uuid = const Uuid();
+  final FaceVerificationConfig _faceConfig;
+  final FaceMatchingService _faceMatching;
+  final FaceAttemptTracker _faceAttempts;
+  final FaceTemplateCache _faceTemplates = FaceTemplateCache();
   late final Future<void> initialization;
   bool _disposed = false;
   bool _schoolSettingsLoadedFromNetwork = false;
+  int _faceLoadToken = 0;
 
   LectureSessionNotifier(
     this._db,
     this._biometrics,
     this._syncEngine, {
     String? Function()? currentUserId,
+    FaceVerificationConfig faceVerificationConfig =
+        FaceVerificationConfig.defaults,
+    DateTime Function() clock = DateTime.now,
   })  : _currentUserId = currentUserId ?? _signedInUserId,
+        _faceConfig = faceVerificationConfig,
+        _faceMatching = FaceMatchingService(faceVerificationConfig),
+        _faceAttempts = FaceAttemptTracker(
+          config: faceVerificationConfig,
+          clock: clock,
+        ),
         super(const SessionState()) {
     initialization = _initialize();
   }
@@ -157,17 +220,25 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
   @override
   void dispose() {
     _disposed = true;
+    _faceLoadToken++;
+    _faceTemplates.clear();
+    _faceAttempts.clear();
     super.dispose();
   }
+
+  FaceVerificationConfig get faceVerificationConfig => _faceConfig;
 
   Future<void> _initialize() async {
     final initialTransport = await _syncEngine.currentTransport();
     final pendingCount = await _db.getPendingSyncCount();
     final settings = await _db.getSchoolSettings();
+    final passModeSettings = await _db.getPassModeSettings();
     _setState((current) => current.copyWith(
           networkTransport: initialTransport,
           pendingSyncCount: pendingCount,
           excusedCountsAsAttended: settings.excusedCountsAsAttended,
+          quickScanEnabled: passModeSettings.quickScanEnabled,
+          teacherDeviceCheckOnExit: passModeSettings.teacherDeviceCheckOnExit,
         ));
     if (_disposed) return;
 
@@ -790,12 +861,74 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     );
   }
 
+  /// Loads decrypted templates for the current roster into session memory.
+  ///
+  /// Stale loads are zeroed rather than cached so switching classes cannot leave
+  /// another lecture's templates in memory.
+  Future<void> _loadFaceTemplatesForRoster(List<Student> roster) async {
+    final loadToken = ++_faceLoadToken;
+    _faceAttempts.clear();
+    if (roster.isEmpty) {
+      _faceTemplates.clear();
+      _setState((current) => current.copyWith(
+            faceTemplateCount: 0,
+            unreadableFaceTemplateCount: 0,
+            clearFaceTemplateError: true,
+          ));
+      return;
+    }
+    try {
+      final result = await _db.getFaceTemplateEmbeddingsForStudents(
+        roster.map((student) => student.id).toList(growable: false),
+      );
+      if (_disposed || loadToken != _faceLoadToken) {
+        for (final template in result.templates) {
+          zeroFaceEmbedding(template.embedding);
+        }
+        return;
+      }
+      _faceTemplates.replaceAll(result.templates);
+      _setState((current) => current.copyWith(
+            faceTemplateCount: _faceTemplates.length,
+            unreadableFaceTemplateCount: result.unreadableCount,
+            clearFaceTemplateError: true,
+          ));
+    } catch (error) {
+      if (_disposed || loadToken != _faceLoadToken) return;
+      _faceTemplates.clear();
+      _setState((current) => current.copyWith(
+            faceTemplateCount: 0,
+            faceTemplateError: 'Face templates could not be loaded: $error',
+          ));
+    }
+  }
+
+  /// Reloads templates after an in-session enrollment so the new template is
+  /// available without leaving Pass Mode.
+  Future<void> refreshFaceTemplates() async {
+    if (_disposed) return;
+    await _loadFaceTemplatesForRoster(state.roster);
+  }
+
+  /// Drops decrypted templates and per-session attempt counters.
+  void _releaseFaceTemplates() {
+    _faceLoadToken++;
+    _faceTemplates.clear();
+    _faceAttempts.clear();
+    _setState((current) => current.copyWith(
+          faceTemplateCount: 0,
+          unreadableFaceTemplateCount: 0,
+          clearFaceTemplateError: true,
+        ));
+  }
+
   Future<void> selectLecture(Lecture lecture, List<Student> students) async {
     if (state.activeSession?.endedAt == null && state.activeSession != null) {
       throw StateError('End the active session before changing classes.');
     }
     final validationError = await validateLectureAssignmentLocally(lecture);
     if (validationError != null) throw StateError(validationError);
+    _releaseFaceTemplates();
     _setState((current) => current.copyWith(
           activeLecture: lecture,
           roster: students,
@@ -805,6 +938,7 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
   }
 
   Future<void> restoreActiveSession(String teacherId) async {
+    _releaseFaceTemplates();
     _setState((current) => current.copyWith(
           isRestoring: true,
           clearActiveLecture: true,
@@ -831,12 +965,14 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
               for (final record in records) record.studentId: record,
             },
           ));
+      await _loadFaceTemplatesForRoster(roster);
     } finally {
       _setState((current) => current.copyWith(isRestoring: false));
     }
   }
 
   void clearActiveSessionState() {
+    _releaseFaceTemplates();
     _setState((current) => current.copyWith(
           clearActiveLecture: true,
           clearActiveSession: true,
@@ -855,6 +991,9 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     }
     final validationError = await validateStartSessionLocally();
     if (validationError != null) throw StateError(validationError);
+    _faceLoadToken++;
+    _faceTemplates.clear();
+    _faceAttempts.clear();
     await _db.cacheLectureRoster(lecture, students);
     final alphabetical = await _db.getAlphabeticalRoster(lecture.id);
     final now = DateTime.now();
@@ -893,7 +1032,10 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
           networkTransport: transport,
           excusedCountsAsAttended: current.excusedCountsAsAttended,
           schoolSettingsError: current.schoolSettingsError,
+          quickScanEnabled: current.quickScanEnabled,
+          teacherDeviceCheckOnExit: current.teacherDeviceCheckOnExit,
         ));
+    await _loadFaceTemplatesForRoster(alphabetical);
   }
 
   Future<void> lockPassMode() async {
@@ -915,6 +1057,11 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
           activeSession: session.copyWith(isLockedPassMode: isLocked),
           pendingSyncCount: pendingCount,
         ));
+    if (isLocked) {
+      await _loadFaceTemplatesForRoster(state.roster);
+    } else {
+      _releaseFaceTemplates();
+    }
   }
 
   Future<SyncResult> endSession() async {
@@ -936,45 +1083,100 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
           },
           pendingSyncCount: pendingCount,
         ));
+    _releaseFaceTemplates();
     return syncNow();
   }
 
-  /// Tapping a student row runs native local_auth and commits to SQLite WAL immediately.
-  Future<BiometricVerificationResult> checkInStudentWithBiometrics(
-    Student student,
-  ) async {
+  /// Verifies a captured embedding against the tapped student's template and
+  /// writes attendance. Failed comparisons count toward the 3-strikes rule;
+  /// missing enrollment and malformed samples do not.
+  Future<FaceCheckInResult> checkInStudentWithFaceMatch({
+    required Student student,
+    required List<double> liveEmbedding,
+  }) async {
     final session = state.activeSession;
     final lecture = state.activeLecture;
     if (session == null || lecture == null) {
-      return const BiometricVerificationResult(
+      return const FaceCheckInResult(
         verified: false,
-        method: 'none',
-        errorMessage: 'No active lecture session.',
+        failureCode: 'no_session',
+        message: 'No active lecture session.',
       );
     }
     if (session.endedAt != null) {
-      return const BiometricVerificationResult(
+      return const FaceCheckInResult(
         verified: false,
-        method: 'ended',
-        errorMessage: 'This attendance session has already ended.',
+        failureCode: 'session_ended',
+        message: 'This attendance session has already ended.',
+      );
+    }
+
+    final attempts = _faceAttempts.statusFor(student.id);
+    if (attempts.lockedOut) {
+      return FaceCheckInResult(
+        verified: false,
+        failureCode: 'cooldown',
+        message:
+            'Too many failed face checks. Ask your lecturer to verify you.',
+        attemptsRemaining: 0,
+        cooldownRemaining: attempts.cooldownRemaining,
       );
     }
 
     final existing = state.recordsByStudentId[student.id];
-    if (existing != null && existing.isLocked) {
-      return const BiometricVerificationResult(
+    if (existing != null && existing.status != AttendanceStatus.absent) {
+      return FaceCheckInResult(
         verified: false,
-        method: 'locked',
-        errorMessage: 'Student already checked in and locked.',
+        alreadyCheckedIn: true,
+        failureCode: 'already_checked_in',
+        message:
+            '${student.displayName} already has a record for this session.',
+        score: existing.matchScore,
       );
     }
 
-    final result = await _biometrics.verifyTeacherDevice(
-      studentName: student.displayName,
-    );
+    final template = _faceTemplates.templateFor(student.id);
+    if (template == null) {
+      return FaceCheckInResult(
+        verified: false,
+        failureCode: 'not_enrolled',
+        message:
+            '${student.displayName} has no enrolled face template on this device.',
+        attemptsRemaining: attempts.attemptsRemaining,
+      );
+    }
 
-    if (!result.verified) return result;
+    final FaceMatchDecision decision;
+    try {
+      decision = _faceMatching.verify1to1(
+        liveEmbedding: liveEmbedding,
+        templateEmbedding: template.embedding,
+      );
+    } on ArgumentError {
+      return FaceCheckInResult(
+        verified: false,
+        failureCode: 'invalid_sample',
+        message: 'The camera sample could not be compared. Try again.',
+        attemptsRemaining: attempts.attemptsRemaining,
+      );
+    }
+    if (!decision.accepted) {
+      final failure = _faceAttempts.registerFailure(student.id);
+      final remaining = failure.attemptsRemaining;
+      final message = failure.lockedOut
+          ? 'Face did not match. Ask your lecturer to verify you.'
+          : 'Face did not match. $remaining attempt${remaining == 1 ? '' : 's'} left.';
+      return FaceCheckInResult(
+        verified: false,
+        failureCode: 'no_match',
+        message: message,
+        score: decision.score,
+        attemptsRemaining: remaining,
+        cooldownRemaining: failure.lockedOut ? failure.cooldownRemaining : null,
+      );
+    }
 
+    _faceAttempts.registerSuccess(student.id);
     final now = DateTime.now();
     final elapsedMinutes = now.difference(session.startedAt).inMinutes;
     final status = elapsedMinutes > lecture.lateGraceMinutes
@@ -990,8 +1192,9 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
       status: status,
       checkedInAt: now,
       biometricVerified: true,
-      biometricMethod: result.method,
-      identityMethod: 'device_biometric',
+      biometricMethod: 'face_match',
+      identityMethod: 'face_match',
+      matchScore: decision.score,
       syncStatus: SyncStatus.pending,
       deviceRecordedAt: now,
     );
@@ -1008,7 +1211,60 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
         ));
     _syncEngine.scheduleDebouncedSync();
 
-    return result;
+    return FaceCheckInResult(
+      verified: true,
+      message: '${student.displayName} checked in.',
+      score: decision.score,
+      attemptsRemaining: _faceAttempts.statusFor(student.id).attemptsRemaining,
+    );
+  }
+
+  /// Optional 1:N quick scan. Returns an explicit rejection when the scan is
+  /// ambiguous so the Invigilator UI can fall back to tapping a name.
+  Future<FaceQuickScanResult> identifyStudentByFace({
+    required List<double> liveEmbedding,
+    bool checkInIfMatched = true,
+  }) async {
+    if (state.activeSession == null || state.activeLecture == null) {
+      return const FaceQuickScanResult(
+        rejectionReason: 'No active lecture session.',
+      );
+    }
+    final identification = _faceMatching.identify(
+      liveEmbedding: liveEmbedding,
+      templates: _faceTemplates.all,
+    );
+    if (!identification.accepted || identification.bestMatch == null) {
+      return FaceQuickScanResult(
+        identification: identification,
+        rejectionReason: identification.rejectionReason ??
+            'The face was not recognized confidently.',
+      );
+    }
+    Student? student;
+    for (final candidate in state.roster) {
+      if (candidate.id == identification.bestMatch!.studentId) {
+        student = candidate;
+        break;
+      }
+    }
+    if (student == null) {
+      return FaceQuickScanResult(
+        identification: identification,
+        rejectionReason: 'The matched student is not in this roster.',
+      );
+    }
+    final checkIn = checkInIfMatched
+        ? await checkInStudentWithFaceMatch(
+            student: student,
+            liveEmbedding: liveEmbedding,
+          )
+        : null;
+    return FaceQuickScanResult(
+      identification: identification,
+      student: student,
+      checkIn: checkIn,
+    );
   }
 
   Future<void> teacherOverrideStatus({
@@ -1041,7 +1297,7 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     if (requiresReason &&
         (normalizedReason == null || normalizedReason.isEmpty)) {
       throw ArgumentError(
-        'A reason is required for excused, absent, or device-check overrides.',
+        'A reason is required for excused, absent, or verified check-in overrides.',
       );
     }
     final overrideBy = Supabase.instance.client.auth.currentUser?.id;
@@ -1081,6 +1337,22 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
           pendingSyncCount: pendingCount,
         ));
     _syncEngine.scheduleDebouncedSync();
+  }
+
+  Future<void> setQuickScanEnabled(bool enabled) async {
+    final settings = await _db.getPassModeSettings();
+    final updated = settings.copyWith(quickScanEnabled: enabled);
+    await _db.savePassModeSettings(updated);
+    _setState((current) => current.copyWith(quickScanEnabled: enabled));
+  }
+
+  Future<void> setTeacherDeviceCheckOnExit(bool enabled) async {
+    final settings = await _db.getPassModeSettings();
+    final updated = settings.copyWith(teacherDeviceCheckOnExit: enabled);
+    await _db.savePassModeSettings(updated);
+    _setState(
+      (current) => current.copyWith(teacherDeviceCheckOnExit: enabled),
+    );
   }
 
   Future<SyncResult> syncNow() async {

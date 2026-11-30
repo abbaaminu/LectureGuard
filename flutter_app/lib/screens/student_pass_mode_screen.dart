@@ -7,6 +7,7 @@ import '../services/pass_mode_lock_service.dart';
 import '../services/student_roster.dart';
 import '../services/sync_engine_service.dart';
 import '../widgets/pin_exit_dialog.dart';
+import 'student_face_verification_screen.dart';
 
 class StudentPassModeScreen extends ConsumerStatefulWidget {
   final bool authGateManaged;
@@ -115,6 +116,29 @@ class _StudentPassModeScreenState extends ConsumerState<StudentPassModeScreen>
   }
 
   Future<void> _handleExitAttempt() async {
+    final state = ref.read(lectureSessionProvider);
+    if (state.teacherDeviceCheckOnExit) {
+      final deviceCheck =
+          await ref.read(biometricServiceProvider).verifyTeacherDevice(
+                studentName: 'Pass Mode',
+                action: 'exit Pass Mode',
+              );
+      if (!deviceCheck.verified) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                deviceCheck.errorMessage ??
+                    'Teacher device check failed. Enter the admin PIN to exit.',
+              ),
+              backgroundColor: const Color(0xFFB91C1C),
+            ),
+          );
+        }
+        return;
+      }
+    }
+    if (!mounted) return;
     final pinService = ref.read(pinSecurityProvider);
     final verified = await showAdminPinExitDialog(
       context: context,
@@ -137,46 +161,21 @@ class _StudentPassModeScreenState extends ConsumerState<StudentPassModeScreen>
     }
   }
 
-  Future<void> _onStudentTap(Student student) async {
+  Future<void> _onStudentTap(Student student) =>
+      _openFaceVerification(student: student);
+
+  Future<void> _openFaceVerification({Student? student}) async {
     if (_busy) return;
     setState(() {
       _busy = true;
-      _busyStudentId = student.id;
+      _busyStudentId = student?.id;
     });
-
     try {
-      final result = await ref
-          .read(lectureSessionProvider.notifier)
-          .checkInStudentWithBiometrics(student);
-
-      if (!mounted) return;
-      if (result.verified) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('${student.displayName} verified (${result.method})'),
-            backgroundColor: const Color(0xFF15803D),
-            duration: const Duration(milliseconds: 1200),
-          ),
-        );
-      } else if (result.method == 'unavailable') {
-        await _offerPinProtectedCheckIn(student, result.errorMessage);
-      } else if (result.errorMessage != null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(result.errorMessage!),
-            backgroundColor: const Color(0xFFB91C1C),
-          ),
-        );
-      }
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Could not check in ${student.displayName}: $error'),
-            backgroundColor: const Color(0xFFB91C1C),
-          ),
-        );
-      }
+      await Navigator.of(context).push(
+        MaterialPageRoute<bool>(
+          builder: (context) => StudentFaceVerificationScreen(student: student),
+        ),
+      );
     } finally {
       if (mounted) {
         setState(() {
@@ -184,71 +183,6 @@ class _StudentPassModeScreenState extends ConsumerState<StudentPassModeScreen>
           _busyStudentId = null;
         });
       }
-    }
-  }
-
-  Future<void> _offerPinProtectedCheckIn(
-    Student student,
-    String? biometricMessage,
-  ) async {
-    final useOverride = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('Teacher device check unavailable'),
-        content: Text(
-          biometricMessage ??
-              'No device biometric is enrolled. Use the lecturer PIN to check in this student.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Teacher PIN'),
-          ),
-        ],
-      ),
-    );
-    if (useOverride != true || !mounted) return;
-
-    final verified = await showLecturerPinVerificationDialog(
-      context: context,
-      pinService: ref.read(pinSecurityProvider),
-      title: 'Teacher check-in override',
-      message:
-          'Enter the lecturer PIN to check in ${student.displayName} without a teacher device check.',
-      confirmLabel: 'Verify & Check In',
-    );
-    if (!verified || !mounted) return;
-
-    final sessionState = ref.read(lectureSessionProvider);
-    final session = sessionState.activeSession;
-    final lecture = sessionState.activeLecture;
-    if (session == null || lecture == null) {
-      throw StateError('There is no active attendance session.');
-    }
-    final elapsedMinutes =
-        DateTime.now().difference(session.startedAt).inMinutes;
-    final status = elapsedMinutes > lecture.lateGraceMinutes
-        ? AttendanceStatus.late
-        : AttendanceStatus.present;
-    await ref.read(lectureSessionProvider.notifier).teacherOverrideStatus(
-          student: student,
-          status: status,
-          identityMethod: 'teacher_pin_override',
-          reason:
-              'Lecturer PIN override because the device check was unavailable.',
-        );
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('${student.displayName} checked in by lecturer PIN.'),
-          backgroundColor: const Color(0xFF15803D),
-        ),
-      );
     }
   }
 
@@ -372,30 +306,45 @@ class _StudentPassModeScreenState extends ConsumerState<StudentPassModeScreen>
             Container(
               color: Colors.white,
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-              child: TextField(
-                controller: _searchController,
-                decoration: InputDecoration(
-                  prefixIcon: const Icon(Icons.search),
-                  suffixIcon: _searchQuery.isNotEmpty
-                      ? IconButton(
-                          icon: const Icon(Icons.clear),
-                          onPressed: () {
-                            _searchController.clear();
-                            setState(() => _searchQuery = '');
-                          },
-                        )
-                      : null,
-                  hintText:
-                      'Search students (${sessionState.enrolledCount} enrolled)...',
-                  isDense: true,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _searchController,
+                      decoration: InputDecoration(
+                        prefixIcon: const Icon(Icons.search),
+                        suffixIcon: _searchQuery.isNotEmpty
+                            ? IconButton(
+                                icon: const Icon(Icons.clear),
+                                onPressed: () {
+                                  _searchController.clear();
+                                  setState(() => _searchQuery = '');
+                                },
+                              )
+                            : null,
+                        hintText:
+                            'Search students (${sessionState.enrolledCount} enrolled)...',
+                        isDense: true,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                      onChanged: (val) => setState(() {
+                        _searchQuery = val;
+                        if (val.trim().isNotEmpty) _activeJumpLetter = null;
+                      }),
+                    ),
                   ),
-                ),
-                onChanged: (val) => setState(() {
-                  _searchQuery = val;
-                  if (val.trim().isNotEmpty) _activeJumpLetter = null;
-                }),
+                  if (sessionState.quickScanEnabled) ...[
+                    const SizedBox(width: 8),
+                    IconButton.filledTonal(
+                      key: const Key('pass-mode-quick-scan'),
+                      tooltip: 'Face quick scan',
+                      onPressed: _busy ? null : () => _openFaceVerification(),
+                      icon: const Icon(Icons.face_retouching_natural),
+                    ),
+                  ],
+                ],
               ),
             ),
             const Divider(height: 1),
@@ -469,7 +418,8 @@ class _StudentPassModeScreenState extends ConsumerState<StudentPassModeScreen>
                                             Icon(
                                               isLocked
                                                   ? Icons.verified_user
-                                                  : Icons.fingerprint,
+                                                  : Icons
+                                                      .face_retouching_natural,
                                               color: isLocked
                                                   ? (isLate
                                                       ? const Color(0xFF92400E)

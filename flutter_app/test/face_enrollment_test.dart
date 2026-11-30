@@ -99,6 +99,68 @@ void main() {
     expect(storage.value, isNotNull);
   });
 
+  test('alignment puts the subject-right eye on the OpenCV image-left target',
+      () async {
+    const width = 200;
+    const height = 200;
+    final pixels = Uint8List(width * height * 3);
+    for (var y = 0; y < height; y++) {
+      for (var x = 0; x < width; x++) {
+        final value = ((x ~/ 4) + (y ~/ 4)).isEven ? 200 : 80;
+        final offset = (y * width + x) * 3;
+        pixels[offset] = value;
+        pixels[offset + 1] = value;
+        pixels[offset + 2] = value;
+      }
+    }
+    void paintMarker(int cx, int cy, int red, int green, int blue) {
+      for (var dy = -2; dy <= 2; dy++) {
+        for (var dx = -2; dx <= 2; dx++) {
+          final offset = ((cy + dy) * width + (cx + dx)) * 3;
+          pixels[offset] = red;
+          pixels[offset + 1] = green;
+          pixels[offset + 2] = blue;
+        }
+      }
+    }
+
+    // Subject-right landmarks are on the image-left in an unmirrored frame.
+    paintMarker(80, 70, 255, 0, 0);
+    paintMarker(120, 70, 0, 0, 255);
+    final embedder = _MarkerInspectingEmbeddingEngine();
+    final processor = FaceEnrollmentProcessor(
+      detector: _FixedFaceDetector(
+        const FaceObservation(
+          boundingBox: Rect.fromLTWH(40, 30, 120, 140),
+          yaw: 0,
+          pitch: 0,
+          roll: 0,
+          leftEyeOpenProbability: 0.99,
+          rightEyeOpenProbability: 0.99,
+          landmarks: {
+            FaceLandmarkType.rightEye: Offset(80, 70),
+            FaceLandmarkType.leftEye: Offset(120, 70),
+            FaceLandmarkType.noseBase: Offset(100, 95),
+            FaceLandmarkType.rightMouth: Offset(85, 120),
+            FaceLandmarkType.leftMouth: Offset(115, 120),
+          },
+        ),
+      ),
+      embedder: embedder,
+    );
+
+    final result = await processor.process(FaceEnrollmentFrame(
+      width: width,
+      height: height,
+      rgbBytes: pixels,
+    ));
+
+    expect(result.accepted, isTrue, reason: result.rejectionReason);
+    expect(embedder.redCentroidX, isNotNull);
+    expect(embedder.blueCentroidX, isNotNull);
+    expect(embedder.redCentroidX, lessThan(embedder.blueCentroidX! - 10));
+  });
+
   testWidgets('camera stays closed until consent, then enrols five samples',
       (tester) async {
     final database = _MemoryEnrollmentDatabase();
@@ -392,14 +454,58 @@ class _FakeFaceDetector implements FaceDetectionEngine {
           leftEyeOpenProbability: 0.99,
           rightEyeOpenProbability: 0.99,
           landmarks: {
-            FaceLandmarkType.leftEye: Offset(34, 40),
-            FaceLandmarkType.rightEye: Offset(72, 40),
+            FaceLandmarkType.leftEye: Offset(72, 40),
+            FaceLandmarkType.rightEye: Offset(34, 40),
             FaceLandmarkType.noseBase: Offset(53, 58),
-            FaceLandmarkType.leftMouth: Offset(39, 75),
-            FaceLandmarkType.rightMouth: Offset(68, 75),
+            FaceLandmarkType.leftMouth: Offset(68, 75),
+            FaceLandmarkType.rightMouth: Offset(39, 75),
           },
         ),
       ];
+
+  @override
+  Future<void> close() async {}
+}
+
+class _FixedFaceDetector implements FaceDetectionEngine {
+  final FaceObservation observation;
+
+  const _FixedFaceDetector(this.observation);
+
+  @override
+  Future<List<FaceObservation>> detect(FaceEnrollmentFrame frame) async =>
+      [observation];
+
+  @override
+  Future<void> close() async {}
+}
+
+class _MarkerInspectingEmbeddingEngine implements FaceEmbeddingEngine {
+  double? redCentroidX;
+  double? blueCentroidX;
+
+  @override
+  Future<List<double>> embed(img.Image alignedFace) async {
+    var redTotal = 0.0;
+    var redCount = 0;
+    var blueTotal = 0.0;
+    var blueCount = 0;
+    for (var y = 0; y < alignedFace.height; y++) {
+      for (var x = 0; x < alignedFace.width; x++) {
+        final pixel = alignedFace.getPixel(x, y);
+        if (pixel.r > 200 && pixel.g < 60 && pixel.b < 60) {
+          redTotal += x;
+          redCount++;
+        } else if (pixel.b > 200 && pixel.r < 60 && pixel.g < 60) {
+          blueTotal += x;
+          blueCount++;
+        }
+      }
+    }
+    if (redCount > 0) redCentroidX = redTotal / redCount;
+    if (blueCount > 0) blueCentroidX = blueTotal / blueCount;
+    return List<double>.filled(128, 1);
+  }
 
   @override
   Future<void> close() async {}
