@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:diacritic/diacritic.dart';
 
 enum AttendanceStatus { present, late, absent, excused }
@@ -42,8 +44,7 @@ class Student {
   final String lastName;
   final int? gradeLevel;
   final String? homeroom;
-  final DateTime? biometricEnrollmentCapturedAt;
-  final String? biometricEnrollmentMethod;
+  final DateTime? faceEnrolledAt;
 
   const Student({
     required this.id,
@@ -52,8 +53,7 @@ class Student {
     required this.lastName,
     this.gradeLevel,
     this.homeroom,
-    this.biometricEnrollmentCapturedAt,
-    this.biometricEnrollmentMethod,
+    this.faceEnrolledAt,
   });
 
   String get fullName => lastName.isEmpty ? firstName : '$lastName, $firstName';
@@ -72,14 +72,9 @@ class Student {
         lastName: map['last_name'] as String,
         gradeLevel: map['grade_level'] as int?,
         homeroom: map['homeroom'] as String?,
-        biometricEnrollmentCapturedAt:
-            map['biometric_enrollment_captured_at'] == null
-                ? null
-                : DateTime.parse(
-                    map['biometric_enrollment_captured_at'] as String,
-                  ),
-        biometricEnrollmentMethod:
-            map['biometric_enrollment_method'] as String?,
+        faceEnrolledAt: map['face_enrolled_at'] == null
+            ? null
+            : DateTime.parse(map['face_enrolled_at'] as String),
       );
 
   Map<String, dynamic> toMap() => {
@@ -89,9 +84,7 @@ class Student {
         'last_name': lastName,
         'grade_level': gradeLevel,
         'homeroom': homeroom,
-        'biometric_enrollment_captured_at':
-            biometricEnrollmentCapturedAt?.toIso8601String(),
-        'biometric_enrollment_method': biometricEnrollmentMethod,
+        'face_enrolled_at': faceEnrolledAt?.toIso8601String(),
       };
 }
 
@@ -278,6 +271,8 @@ class AttendanceRecord {
   final DateTime? checkedInAt;
   final bool biometricVerified;
   final String? biometricMethod;
+  final String? identityMethod;
+  final double? matchScore;
   final String? overrideReason;
   final String? overrideBy;
   final SyncStatus syncStatus;
@@ -294,6 +289,8 @@ class AttendanceRecord {
     this.checkedInAt,
     this.biometricVerified = false,
     this.biometricMethod,
+    this.identityMethod,
+    this.matchScore,
     this.overrideReason,
     this.overrideBy,
     this.syncStatus = SyncStatus.pending,
@@ -311,6 +308,8 @@ class AttendanceRecord {
     DateTime? checkedInAt,
     bool? biometricVerified,
     String? biometricMethod,
+    String? identityMethod,
+    double? matchScore,
     String? overrideReason,
     String? overrideBy,
     SyncStatus? syncStatus,
@@ -327,6 +326,8 @@ class AttendanceRecord {
         checkedInAt: checkedInAt ?? this.checkedInAt,
         biometricVerified: biometricVerified ?? this.biometricVerified,
         biometricMethod: biometricMethod ?? this.biometricMethod,
+        identityMethod: identityMethod ?? this.identityMethod,
+        matchScore: matchScore ?? this.matchScore,
         overrideReason: overrideReason ?? this.overrideReason,
         overrideBy: overrideBy ?? this.overrideBy,
         syncStatus: syncStatus ?? this.syncStatus,
@@ -335,25 +336,31 @@ class AttendanceRecord {
         attemptCount: attemptCount ?? this.attemptCount,
       );
 
-  factory AttendanceRecord.fromMap(Map<String, dynamic> map) =>
-      AttendanceRecord(
-        id: map['id'] as String,
-        sessionId: map['session_id'] as String,
-        lectureId: map['lecture_id'] as String,
-        studentId: map['student_id'] as String,
-        status: AttendanceStatus.values.byName(map['status'] as String),
-        checkedInAt: map['checked_in_at'] != null
-            ? DateTime.parse(map['checked_in_at'] as String)
-            : null,
-        biometricVerified: (map['biometric_verified'] as int) == 1,
-        biometricMethod: map['biometric_method'] as String?,
-        overrideReason: map['override_reason'] as String?,
-        overrideBy: map['override_by'] as String?,
-        syncStatus: SyncStatus.values.byName(map['sync_status'] as String),
-        deviceRecordedAt: DateTime.parse(map['device_recorded_at'] as String),
-        rowVersion: (map['row_version'] as int?) ?? 1,
-        attemptCount: (map['attempt_count'] as int?) ?? 0,
-      );
+  factory AttendanceRecord.fromMap(Map<String, dynamic> map) {
+    final biometricVerified =
+        map['biometric_verified'] == true || map['biometric_verified'] == 1;
+    return AttendanceRecord(
+      id: map['id'] as String,
+      sessionId: map['session_id'] as String,
+      lectureId: map['lecture_id'] as String,
+      studentId: map['student_id'] as String,
+      status: AttendanceStatus.values.byName(map['status'] as String),
+      checkedInAt: map['checked_in_at'] != null
+          ? DateTime.parse(map['checked_in_at'] as String)
+          : null,
+      biometricVerified: biometricVerified,
+      biometricMethod: map['biometric_method'] as String?,
+      identityMethod: map['identity_method'] as String? ??
+          (biometricVerified ? 'device_biometric' : null),
+      matchScore: (map['match_score'] as num?)?.toDouble(),
+      overrideReason: map['override_reason'] as String?,
+      overrideBy: map['override_by'] as String?,
+      syncStatus: SyncStatus.values.byName(map['sync_status'] as String),
+      deviceRecordedAt: DateTime.parse(map['device_recorded_at'] as String),
+      rowVersion: (map['row_version'] as int?) ?? 1,
+      attemptCount: (map['attempt_count'] as int?) ?? 0,
+    );
+  }
 
   Map<String, dynamic> toSqliteMap() => {
         'id': id,
@@ -364,6 +371,8 @@ class AttendanceRecord {
         'checked_in_at': checkedInAt?.toIso8601String(),
         'biometric_verified': biometricVerified ? 1 : 0,
         'biometric_method': biometricMethod,
+        'identity_method': identityMethod,
+        'match_score': matchScore,
         'override_reason': overrideReason,
         'override_by': overrideBy,
         'sync_status': syncStatus.name,
@@ -388,9 +397,106 @@ class AttendanceRecord {
         'checked_in_at': checkedInAt?.toUtc().toIso8601String(),
         'biometric_verified': biometricVerified,
         'biometric_method': biometricMethod,
+        'identity_method': identityMethod,
+        'match_score': matchScore,
         'override_reason': overrideReason,
         'override_by': overrideBy,
         'device_recorded_at': deviceRecordedAt.toUtc().toIso8601String(),
+      };
+}
+
+class FaceTemplate {
+  final String id;
+  final String studentId;
+  final Uint8List encryptedEmbedding;
+  final Uint8List encryptionNonce;
+  final Uint8List encryptionMac;
+  final String modelVersion;
+  final double? qualityScore;
+  final String? createdBy;
+  final DateTime createdAt;
+  final DateTime? revokedAt;
+
+  const FaceTemplate({
+    required this.id,
+    required this.studentId,
+    required this.encryptedEmbedding,
+    required this.encryptionNonce,
+    required this.encryptionMac,
+    required this.modelVersion,
+    this.qualityScore,
+    this.createdBy,
+    required this.createdAt,
+    this.revokedAt,
+  });
+
+  factory FaceTemplate.fromMap(Map<String, Object?> map) => FaceTemplate(
+        id: map['id'] as String,
+        studentId: map['student_id'] as String,
+        encryptedEmbedding:
+            Uint8List.fromList(map['encrypted_embedding'] as List<int>),
+        encryptionNonce:
+            Uint8List.fromList(map['encryption_nonce'] as List<int>),
+        encryptionMac: Uint8List.fromList(map['encryption_mac'] as List<int>),
+        modelVersion: map['model_version'] as String,
+        qualityScore: (map['quality_score'] as num?)?.toDouble(),
+        createdBy: map['created_by'] as String?,
+        createdAt: DateTime.parse(map['created_at'] as String),
+        revokedAt: map['revoked_at'] == null
+            ? null
+            : DateTime.parse(map['revoked_at'] as String),
+      );
+
+  Map<String, Object?> toSqliteMap() => {
+        'id': id,
+        'student_id': studentId,
+        'encrypted_embedding': encryptedEmbedding,
+        'encryption_nonce': encryptionNonce,
+        'encryption_mac': encryptionMac,
+        'model_version': modelVersion,
+        'quality_score': qualityScore,
+        'created_by': createdBy,
+        'created_at': createdAt.toIso8601String(),
+        'revoked_at': revokedAt?.toIso8601String(),
+      };
+}
+
+class StudentBiometricConsent {
+  final String id;
+  final String studentId;
+  final String consentGivenBy;
+  final String consentType;
+  final DateTime consentedAt;
+  final DateTime? withdrawnAt;
+
+  const StudentBiometricConsent({
+    required this.id,
+    required this.studentId,
+    required this.consentGivenBy,
+    required this.consentType,
+    required this.consentedAt,
+    this.withdrawnAt,
+  });
+
+  factory StudentBiometricConsent.fromMap(Map<String, Object?> map) =>
+      StudentBiometricConsent(
+        id: map['id'] as String,
+        studentId: map['student_id'] as String,
+        consentGivenBy: map['consent_given_by'] as String,
+        consentType: map['consent_type'] as String,
+        consentedAt: DateTime.parse(map['consented_at'] as String),
+        withdrawnAt: map['withdrawn_at'] == null
+            ? null
+            : DateTime.parse(map['withdrawn_at'] as String),
+      );
+
+  Map<String, Object?> toSqliteMap() => {
+        'id': id,
+        'student_id': studentId,
+        'consent_given_by': consentGivenBy,
+        'consent_type': consentType,
+        'consented_at': consentedAt.toIso8601String(),
+        'withdrawn_at': withdrawnAt?.toIso8601String(),
       };
 }
 

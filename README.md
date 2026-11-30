@@ -57,6 +57,10 @@ Apply these SQL files in order using the Supabase CLI or SQL editor:
 8. `supabase/migrations/008_teacher_enrollment_and_staff_scope.sql` — moves
    student enrollment to the assigned teacher, limits admin student/enrollment
    access to reporting, and permits missing grade/homeroom details.
+9. `supabase/migrations/009_student_face_identity.sql` — prepares consent and
+   per-student face-template tables, adds identity-method attendance fields, and
+   limits raw templates to assigned teachers. Face capture and matching are
+   not implemented by this migration.
 
 ### Creating staff logins
 
@@ -122,14 +126,18 @@ roster for offline use and syncs in batches when network reachability returns.
 Completed session history remains available from local SQLite.
 
 `local_auth` confirms that a fingerprint (or Face ID, where supported)
-registered on this device was successfully used. It does **not** identify which
-student supplied the biometric. Pass Mode therefore remains an assisted
-attendance workflow; it is not proof of student identity.
+registered on the teacher's device was successfully used. It does **not**
+identify which student supplied the biometric. Check-in records classify this
+as `identity_method = 'device_biometric'` and the teacher UI calls it a
+**Teacher device check**—not student biometric verification.
 
-The teacher enrollment workflow records only the successful device-biometric
-verification time and method in local SQLite. The app cannot capture or store
-fingerprint/face templates or associate a device biometric with an individual
-student.
+Teacher enrollment currently requires that device check, but it does not
+enroll a student's face and does not populate `face_enrolled_at`. The database
+and local SQLite schema now prepare consent and face-template storage. Local
+embeddings are encrypted with AES-GCM using a random key in
+`flutter_secure_storage`; no camera capture, face embedding, or face matching
+code is implemented yet. Pass Mode remains an assisted attendance workflow,
+not proof of student identity.
 
 On iPhone and iPad, Guided Access must be enabled and started by the device
 operator, or a school MDM must apply supervised Single App Mode. Pass Mode
@@ -147,14 +155,14 @@ for Pass Mode check-in today.
 | Per-student QR / NFC card | The student presents their own card; the camera (QR) or NFC reader resolves the card token to a student id. | Possession of the card. | Not implemented. No scanner or NFC dependency is shipped. |
 | Student-entered PIN bound to the student id | After the roster tap, the student types a short PIN that is bound to their student id (`students.id`). | Knowledge of a secret tied to one student. | Not implemented. The PIN in the app is the lecturer/admin exit and override PIN (`PinSecurityService`), never a student credential. |
 | One device per student (BYOD) | Each student signs in on their own phone and checks themselves in; the session is scoped to their account. | Account possession. | Partially implemented. An admin-linked student account can sign in to a read-only **My Attendance** history; self check-in is not implemented. Pass Mode remains a shared invigilator tablet. |
-| Teacher attestation | The invigilator taps the student on the roster and confirms the check-in. | The invigilator's judgement, recorded as `override_by` + `override_reason`. | **Implemented.** The tap is gated by the device biometric; when biometrics are unavailable the lecturer PIN authorises an override and the reason is stored on the record. |
-| Per-student face enrolment | Each student's face is enrolled once, then matched at check-in. | Biometric identity of that student. | Not implemented. `local_auth` only verifies a fingerprint/Face ID enrolled on the shared device, which the limitation above explains is not student identity. |
+| Teacher attestation | The invigilator taps the student on the roster and confirms the check-in. | The invigilator's judgement, recorded as `override_by` + `override_reason`. | **Implemented.** The check-in records a `device_biometric` teacher-device check, not the student's identity; the lecturer PIN can authorize an override when the device check is unavailable. |
+| Per-student face enrolment | Each student's face is enrolled once, then matched at check-in. | Biometric identity of that student. | **Schema prepared only.** Consent and encrypted-template storage are defined, but no camera capture, face enrollment, or matching is implemented. |
 
-**Implemented today: teacher attestation.** A roster tap plus device biometric (or
-lecturer-PIN override with a stored reason) is an invigilator-attested check-in,
-not a proof of student identity. The other four options need a new credential
-store (card tokens, per-student PIN hashes, or face templates) and are out of
-scope for the current schema.
+**Implemented today: teacher attestation.** A roster tap plus a teacher device
+check (or lecturer-PIN override with a stored reason) is an
+invigilator-attested check-in, not proof of student identity. QR/NFC, student
+PIN, and BYOD self-check-in remain unimplemented; face identity has storage
+schema only.
 
 ## Pass Mode device lockdown
 

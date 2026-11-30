@@ -46,7 +46,7 @@ void main() {
     await database.close();
   });
 
-  test('biometric verification gates and persists teacher enrollment locally',
+  test('teacher device check gates enrollment without claiming face capture',
       () async {
     final result = await notifier.enrollStudentInLecture(
       lecture: lecture,
@@ -61,8 +61,7 @@ void main() {
     expect(roster, hasLength(1));
     expect(roster.single.displayName, 'Amina Bello');
     expect(roster.single.studentCode, 'REG-42');
-    expect(roster.single.biometricEnrollmentMethod, 'fingerprint');
-    expect(roster.single.biometricEnrollmentCapturedAt, isNotNull);
+    expect(roster.single.faceEnrolledAt, isNull);
     expect(
       await database.getPendingTeacherEnrollments('teacher-1'),
       hasLength(1),
@@ -96,7 +95,7 @@ class _EnrollmentBiometricService extends BiometricService {
   String? action;
 
   @override
-  Future<BiometricVerificationResult> verifyStudentIdentity({
+  Future<BiometricVerificationResult> verifyTeacherDevice({
     required String studentName,
     String action = 'check in',
   }) async {

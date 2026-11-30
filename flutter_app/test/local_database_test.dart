@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lecture_guard/models/attendance_models.dart';
 import 'package:lecture_guard/services/local_database_service.dart';
+import 'package:lecture_guard/services/face_template_encryption_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -56,4 +57,174 @@ void main() {
     final cached = await service.getCachedLecture(lecture.id);
     expect(cached?.academicTerm, '2026-T2');
   });
+
+  test(
+      'v10 databases upgrade without treating device checks as face enrollment',
+      () async {
+    final directory =
+        await Directory.systemTemp.createTemp('lectureguard_v10_upgrade');
+    final databasePath = p.join(directory.path, 'lectureguard.db');
+    final oldDatabase = await databaseFactoryFfi.openDatabase(
+      databasePath,
+      options: OpenDatabaseOptions(
+        version: 10,
+        onCreate: (db, version) async {
+          await db.execute('''
+            CREATE TABLE students (
+              id TEXT PRIMARY KEY,
+              student_code TEXT NOT NULL UNIQUE,
+              first_name TEXT NOT NULL,
+              last_name TEXT NOT NULL,
+              grade_level INTEGER,
+              homeroom TEXT,
+              biometric_enrollment_captured_at TEXT,
+              biometric_enrollment_method TEXT
+            )
+          ''');
+          await db.insert('students', {
+            'id': 'student-old',
+            'student_code': 'OLD-1',
+            'first_name': 'Old',
+            'last_name': 'Student',
+            'biometric_enrollment_captured_at': '2026-11-20T09:00:00',
+            'biometric_enrollment_method': 'fingerprint',
+          });
+          await db.execute('''
+            CREATE TABLE attendance_records (
+              id TEXT PRIMARY KEY,
+              session_id TEXT NOT NULL,
+              lecture_id TEXT NOT NULL,
+              student_id TEXT NOT NULL,
+              status TEXT NOT NULL,
+              checked_in_at TEXT,
+              biometric_verified INTEGER NOT NULL DEFAULT 0,
+              biometric_method TEXT,
+              override_reason TEXT,
+              override_by TEXT,
+              sync_status TEXT NOT NULL DEFAULT 'pending',
+              device_recorded_at TEXT NOT NULL,
+              row_version INTEGER NOT NULL DEFAULT 1,
+              attempt_count INTEGER NOT NULL DEFAULT 0,
+              last_error TEXT,
+              next_retry_at TEXT,
+              UNIQUE(session_id, student_id)
+            )
+          ''');
+          await db.insert('attendance_records', {
+            'id': 'record-old',
+            'session_id': 'session-old',
+            'lecture_id': 'lecture-old',
+            'student_id': 'student-old',
+            'status': 'present',
+            'biometric_verified': 1,
+            'biometric_method': 'fingerprint',
+            'device_recorded_at': '2026-11-20T09:00:00',
+          });
+        },
+      ),
+    );
+    await oldDatabase.close();
+
+    final keyStorage = _MemoryFaceTemplateKeyStorage();
+    final service = LocalDatabaseService(
+      factory: databaseFactoryFfi,
+      databasePath: databasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: keyStorage,
+      ),
+    );
+    addTearDown(() async {
+      await service.close();
+      await directory.delete(recursive: true);
+    });
+
+    final db = await service.database;
+    expect(await db.getVersion(), 11);
+    final studentColumns = await db.rawQuery('PRAGMA table_info(students);');
+    final studentColumnNames =
+        studentColumns.map((column) => column['name']).toList();
+    expect(studentColumnNames, contains('face_enrolled_at'));
+    expect(studentColumnNames, isNot(contains('biometric_enrollment_method')));
+    final student = (await db.query('students')).single;
+    expect(student['id'], 'student-old');
+    expect(student['face_enrolled_at'], isNull);
+
+    final recordColumns =
+        await db.rawQuery('PRAGMA table_info(attendance_records);');
+    final recordColumnNames =
+        recordColumns.map((column) => column['name']).toList();
+    expect(recordColumnNames, containsAll(['identity_method', 'match_score']));
+    final record = (await db.query('attendance_records')).single;
+    expect(record['id'], 'record-old');
+    expect(record['identity_method'], isNull);
+
+    final templateColumns =
+        await db.rawQuery('PRAGMA table_info(face_templates);');
+    final templateColumnNames =
+        templateColumns.map((column) => column['name']).toList();
+    expect(
+      templateColumnNames,
+      containsAll([
+        'encrypted_embedding',
+        'encryption_nonce',
+        'encryption_mac',
+      ]),
+    );
+    expect(templateColumnNames, isNot(contains('embedding')));
+    final consentTables = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table' "
+      "AND name = 'student_biometric_consents';",
+    );
+    expect(consentTables, hasLength(1));
+  });
+
+  test('face embeddings are AES-GCM encrypted before SQLite persistence',
+      () async {
+    final keyStorage = _MemoryFaceTemplateKeyStorage();
+    final service = LocalDatabaseService(
+      factory: databaseFactoryFfi,
+      databasePath: inMemoryDatabasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: keyStorage,
+      ),
+    );
+    addTearDown(service.close);
+    final db = await service.database;
+    await db.insert('students', {
+      'id': 'student-face',
+      'student_code': 'FACE-1',
+      'first_name': 'Face',
+      'last_name': 'Student',
+    });
+    final embedding = List<int>.generate(128, (index) => index % 256);
+
+    await service.saveFaceTemplate(
+      id: 'template-face',
+      studentId: 'student-face',
+      embedding: embedding,
+      modelVersion: 'face-model-v1',
+      createdBy: 'teacher-1',
+      qualityScore: 0.9,
+    );
+
+    final row = (await db.query('face_templates')).single;
+    final ciphertext = row['encrypted_embedding'] as List<int>;
+    expect(ciphertext, isNot(embedding));
+    expect((row['encryption_nonce'] as List<int>), hasLength(12));
+    expect((row['encryption_mac'] as List<int>), hasLength(16));
+    expect(keyStorage.value, isNotNull);
+    expect(await service.getFaceTemplateEmbedding('template-face'), embedding);
+  });
+}
+
+class _MemoryFaceTemplateKeyStorage implements FaceTemplateKeyStorage {
+  String? value;
+
+  @override
+  Future<String?> readKey() async => value;
+
+  @override
+  Future<void> writeKey(String value) async {
+    this.value = value;
+  }
 }

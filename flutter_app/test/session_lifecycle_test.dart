@@ -60,6 +60,7 @@ void main() {
     status: AttendanceStatus.present,
     biometricVerified: true,
     biometricMethod: 'fingerprint',
+    identityMethod: 'device_biometric',
     checkedInAt: startedAt,
     deviceRecordedAt: startedAt,
   );
@@ -245,6 +246,33 @@ void main() {
     final record = notifier.state.recordsByStudentId[studentTwo.id];
     expect(record?.status, AttendanceStatus.absent);
     expect(record?.biometricVerified, isFalse);
+    notifier.dispose();
+    sync.dispose();
+  });
+
+  test('device biometric check-in records a teacher device identity method',
+      () async {
+    final sync = _OfflineSyncEngine(database);
+    final notifier = LectureSessionNotifier(
+      database,
+      _VerifiedDeviceCheckService(),
+      sync,
+      currentUserId: () => lecture.teacherId,
+    );
+    await notifier.initialization;
+    await notifier.restoreActiveSession(lecture.teacherId);
+
+    final result = await notifier.checkInStudentWithBiometrics(studentTwo);
+
+    expect(result.verified, isTrue);
+    final record = (await database.getSessionRecords(session.id))
+        .singleWhere((item) => item.studentId == studentTwo.id);
+    expect(record.identityMethod, 'device_biometric');
+    expect(record.matchScore, isNull);
+    expect(
+      record.toSupabasePayload()['identity_method'],
+      'device_biometric',
+    );
     notifier.dispose();
     sync.dispose();
   });
@@ -495,4 +523,16 @@ class _CallbackSyncEngine extends SyncEngineService {
   }) {
     connectivityCallback = onConnectivityChanged;
   }
+}
+
+class _VerifiedDeviceCheckService extends BiometricService {
+  @override
+  Future<BiometricVerificationResult> verifyTeacherDevice({
+    required String studentName,
+    String action = 'check in',
+  }) async =>
+      const BiometricVerificationResult(
+        verified: true,
+        method: 'fingerprint',
+      );
 }

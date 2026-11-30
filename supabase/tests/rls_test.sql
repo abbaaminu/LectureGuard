@@ -51,6 +51,7 @@ GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated;
 \ir ../migrations/006_grants_and_role_provisioning.sql
 \ir ../migrations/007_teacher_update_own_lecture_schedule.sql
 \ir ../migrations/008_teacher_enrollment_and_staff_scope.sql
+\ir ../migrations/009_student_face_identity.sql
 
 DO $$
 BEGIN
@@ -102,6 +103,35 @@ BEGIN
      OR NOT has_table_privilege('authenticated', 'public.school_settings', 'UPDATE') THEN
     RAISE EXCEPTION 'authenticated is missing the school_settings privileges';
   END IF;
+  IF NOT has_table_privilege(
+       'authenticated', 'public.student_face_templates', 'SELECT'
+     )
+     OR NOT has_table_privilege(
+       'authenticated', 'public.student_face_templates', 'INSERT'
+     )
+     OR has_table_privilege(
+       'authenticated', 'public.student_face_templates', 'UPDATE'
+     )
+     OR has_table_privilege(
+       'authenticated', 'public.student_face_templates', 'DELETE'
+     )
+     OR NOT has_table_privilege(
+       'authenticated', 'public.student_biometric_consents', 'SELECT'
+     )
+     OR NOT has_table_privilege(
+       'authenticated', 'public.student_biometric_consents', 'INSERT'
+     )
+     OR has_table_privilege(
+       'authenticated', 'public.student_biometric_consents', 'UPDATE'
+     )
+     OR has_table_privilege(
+       'anon', 'public.student_face_templates', 'INSERT'
+     )
+     OR has_table_privilege(
+       'anon', 'public.student_biometric_consents', 'INSERT'
+     ) THEN
+    RAISE EXCEPTION 'biometric tables have unexpected migration 009 privileges';
+  END IF;
   IF NOT has_function_privilege(
        'authenticated', 'public.current_user_role()', 'EXECUTE'
      )
@@ -117,6 +147,18 @@ BEGIN
        'EXECUTE'
      ) THEN
     RAISE EXCEPTION 'authenticated is missing an EXECUTE grant from migration 006';
+  END IF;
+  IF NOT has_function_privilege(
+       'authenticated',
+       'public.admin_revoke_student_face_templates(uuid)',
+       'EXECUTE'
+     )
+     OR has_function_privilege(
+       'anon',
+       'public.admin_revoke_student_face_templates(uuid)',
+       'EXECUTE'
+     ) THEN
+    RAISE EXCEPTION 'admin face-template revocation has unexpected privileges';
   END IF;
   IF NOT has_function_privilege(
        'authenticated',
@@ -179,11 +221,32 @@ VALUES
   ('30000000-0000-0000-0000-000000000006', '20000000-0000-0000-0000-000000000002',
    '00000000-0000-0000-0000-000000000003', DATE '2026-10-01', 'device-2');
 
-INSERT INTO public.attendance_records (session_id, lecture_id, student_id, status)
-SELECT ats.id, ats.lecture_id, '10000000-0000-0000-0000-000000000001', 'present'
+INSERT INTO public.attendance_records (
+  session_id, lecture_id, student_id, status, identity_method
+)
+SELECT ats.id, ats.lecture_id, '10000000-0000-0000-0000-000000000001',
+       'present', 'device_biometric'
 FROM public.attendance_sessions AS ats
 WHERE ats.lecture_id = '20000000-0000-0000-0000-000000000001'
   AND ats.session_date <= DATE '2026-10-02';
+DO $$
+BEGIN
+  BEGIN
+    INSERT INTO public.attendance_records (
+      session_id, lecture_id, student_id, status, identity_method
+    )
+    VALUES (
+      '30000000-0000-0000-0000-000000000003',
+      '20000000-0000-0000-0000-000000000001',
+      '10000000-0000-0000-0000-000000000001',
+      'present',
+      'unknown_method'
+    );
+    RAISE EXCEPTION 'attendance_records accepted an invalid identity method';
+  EXCEPTION WHEN check_violation THEN NULL;
+  END;
+END;
+$$;
 INSERT INTO public.attendance_records (session_id, lecture_id, student_id, status)
 VALUES (
   '30000000-0000-0000-0000-000000000004',
@@ -198,6 +261,27 @@ VALUES (
   '10000000-0000-0000-0000-000000000002',
   'present'
 );
+
+INSERT INTO public.student_face_templates (
+  id, student_id, embedding, model_version, quality_score, created_by
+)
+VALUES
+  ('40000000-0000-0000-0000-000000000001',
+   '10000000-0000-0000-0000-000000000001',
+   decode('010203', 'hex'), 'test-model-v1', 0.95,
+   '00000000-0000-0000-0000-000000000002'),
+  ('40000000-0000-0000-0000-000000000002',
+   '10000000-0000-0000-0000-000000000002',
+   decode('040506', 'hex'), 'test-model-v1', 0.90,
+   '00000000-0000-0000-0000-000000000003');
+INSERT INTO public.student_biometric_consents (
+  id, student_id, consent_given_by, consent_type
+)
+VALUES
+  ('50000000-0000-0000-0000-000000000001',
+   '10000000-0000-0000-0000-000000000001', 'Student One', 'self'),
+  ('50000000-0000-0000-0000-000000000002',
+   '10000000-0000-0000-0000-000000000002', 'Guardian Two', 'guardian');
 
 -- Trigger-created accounts are always students and have a usable profile row.
 INSERT INTO auth.users (id, email, raw_user_meta_data)
@@ -305,7 +389,9 @@ BEGIN
      OR (SELECT count(*) FROM public.lectures) <> 0
      OR (SELECT count(*) FROM public.enrollments) <> 0
      OR (SELECT count(*) FROM public.attendance_sessions) <> 0
-     OR (SELECT count(*) FROM public.attendance_records) <> 0 THEN
+     OR (SELECT count(*) FROM public.attendance_records) <> 0
+     OR (SELECT count(*) FROM public.student_face_templates) <> 0
+     OR (SELECT count(*) FROM public.student_biometric_consents) <> 0 THEN
     RAISE EXCEPTION 'anon unexpectedly read table rows';
   END IF;
   BEGIN
@@ -342,6 +428,8 @@ BEGIN
      OR (SELECT count(*) FROM public.enrollments) <> 1
      OR (SELECT count(*) FROM public.attendance_sessions) <> 5
      OR own_records <> 3
+     OR (SELECT count(*) FROM public.student_face_templates) <> 0
+     OR (SELECT count(*) FROM public.student_biometric_consents) <> 0
      OR (SELECT count(*) FROM public.school_settings) <> 1
      OR (SELECT count(*) FROM public.v_student_attendance_summary) <> 1
      OR (SELECT count(*) FROM public.teacher_submission_logs(1000, 0)) <> 0 THEN
@@ -370,6 +458,31 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'student can read another student attendance record';
   END IF;
+  BEGIN
+    INSERT INTO public.student_face_templates (
+      student_id, embedding, model_version, created_by
+    )
+    VALUES (
+      '10000000-0000-0000-0000-000000000001',
+      decode('0708', 'hex'),
+      'student-test',
+      auth.uid()
+    );
+    RAISE EXCEPTION 'student inserted a face template';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    INSERT INTO public.student_biometric_consents (
+      student_id, consent_given_by, consent_type
+    )
+    VALUES (
+      '10000000-0000-0000-0000-000000000001',
+      'Student One',
+      'self'
+    );
+    RAISE EXCEPTION 'student inserted a biometric consent';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
   IF (SELECT excused_counts_as_attended
       FROM public.school_settings WHERE id = 1) THEN
     RAISE EXCEPTION 'school setting did not default to not counting excused';
@@ -425,12 +538,63 @@ BEGIN
      OR (SELECT count(*) FROM public.enrollments) <> 1
      OR (SELECT count(*) FROM public.attendance_sessions) <> 5
      OR own_records <> 3
+     OR (SELECT count(*) FROM public.student_face_templates) <> 1
+     OR (SELECT count(*) FROM public.student_biometric_consents) <> 1
      OR (SELECT count(*) FROM public.teacher_submission_logs(1000, 0)) <> 5 THEN
     RAISE EXCEPTION
       'teacher can see rows outside their assigned class (records=%, logs=%)',
       own_records,
       (SELECT count(*) FROM public.teacher_submission_logs(1000, 0));
   END IF;
+  INSERT INTO public.student_face_templates (
+    id, student_id, embedding, model_version, quality_score, created_by
+  )
+  VALUES (
+    '40000000-0000-0000-0000-000000000003',
+    '10000000-0000-0000-0000-000000000001',
+    decode('090a', 'hex'),
+    'test-model-v1',
+    0.88,
+    auth.uid()
+  );
+  INSERT INTO public.student_biometric_consents (
+    id, student_id, consent_given_by, consent_type
+  )
+  VALUES (
+    '50000000-0000-0000-0000-000000000003',
+    '10000000-0000-0000-0000-000000000001',
+    'Guardian One',
+    'guardian'
+  );
+  IF (SELECT count(*) FROM public.student_face_templates) <> 2
+     OR (SELECT count(*) FROM public.student_biometric_consents) <> 2 THEN
+    RAISE EXCEPTION 'teacher could not read own enrolled student biometrics';
+  END IF;
+  BEGIN
+    INSERT INTO public.student_face_templates (
+      student_id, embedding, model_version, created_by
+    )
+    VALUES (
+      '10000000-0000-0000-0000-000000000002',
+      decode('0b0c', 'hex'),
+      'test-model-v1',
+      auth.uid()
+    );
+    RAISE EXCEPTION 'teacher inserted a face template for another teacher''s student';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    INSERT INTO public.student_biometric_consents (
+      student_id, consent_given_by, consent_type
+    )
+    VALUES (
+      '10000000-0000-0000-0000-000000000002',
+      'Guardian Two',
+      'guardian'
+    );
+    RAISE EXCEPTION 'teacher inserted consent for another teacher''s student';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
   IF public.teacher_enroll_student(
        '20000000-0000-0000-0000-000000000001',
        '10000000-0000-0000-0000-000000000007',
@@ -641,6 +805,16 @@ BEGIN
      OR (SELECT count(*) FROM public.teacher_submission_logs(1000, 0)) <> 6 THEN
     RAISE EXCEPTION 'admin cannot see school-wide data';
   END IF;
+  IF (SELECT count(*) FROM public.student_biometric_consents) <> 3
+     OR (SELECT count(*) FROM public.student_face_templates) <> 0 THEN
+    RAISE EXCEPTION
+      'admin consent access or raw face-template isolation is incorrect';
+  END IF;
+  IF public.admin_revoke_student_face_templates(
+       '10000000-0000-0000-0000-000000000001'
+     ) <> 2 THEN
+    RAISE EXCEPTION 'admin could not revoke all of a student''s templates';
+  END IF;
 
   BEGIN
     INSERT INTO public.students (
@@ -756,6 +930,19 @@ BEGIN
 END;
 $$;
 RESET ROLE;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM public.student_face_templates
+    WHERE student_id = '10000000-0000-0000-0000-000000000001'
+      AND revoked_at IS NULL
+  ) THEN
+    RAISE EXCEPTION 'admin revocation did not set revoked_at';
+  END IF;
+END;
+$$;
 
 -- Regression (LOW-04): the reporting views and the chronic-absence page must
 -- keep returning rows when the single school_settings row is missing. A CROSS

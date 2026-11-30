@@ -35,9 +35,9 @@ class BiometricService {
     }
   }
 
-  /// Strictly enforces local hardware biometric verification (biometricOnly: true)
-  /// so students cannot bypass with a device passcode.
-  Future<BiometricVerificationResult> verifyStudentIdentity({
+  /// Confirms a biometric registered on the teacher's device, not a student's
+  /// identity.
+  Future<BiometricVerificationResult> verifyTeacherDevice({
     required String studentName,
     String action = 'check in',
   }) async {
@@ -48,7 +48,7 @@ class BiometricService {
           verified: false,
           method: 'unavailable',
           errorMessage:
-              'Biometric verification is unavailable or not enrolled on this device.',
+              'Teacher device check is unavailable or not enrolled on this device.',
         );
       }
 
@@ -58,7 +58,7 @@ class BiometricService {
           verified: false,
           method: 'unavailable',
           errorMessage:
-              'No biometrics are enrolled. A teacher can check in the student with the lecturer PIN.',
+              'No device biometric is enrolled. Use the lecturer PIN to check in the student.',
         );
       }
       final methodLabel = types.contains(BiometricType.face)
@@ -68,8 +68,7 @@ class BiometricService {
               : 'biometric';
 
       final didAuthenticate = await _auth.authenticate(
-        localizedReason:
-            'Verify with a device biometric to $action $studentName',
+        localizedReason: 'Teacher device check to $action $studentName',
         options: const AuthenticationOptions(
           biometricOnly: true,
           stickyAuth: true,
@@ -82,7 +81,7 @@ class BiometricService {
         verified: didAuthenticate,
         method: methodLabel,
         errorMessage:
-            didAuthenticate ? null : 'Biometric verification cancelled.',
+            didAuthenticate ? null : 'Teacher device check was cancelled.',
       );
     } on PlatformException catch (e) {
       String message = 'Biometric check failed.';
@@ -95,12 +94,12 @@ class BiometricService {
               'The biometric sensor is locked. A teacher can check in the student with the lecturer PIN.',
         );
       } else if (e.code == auth_error.notEnrolled) {
-        message = 'No biometrics enrolled on this device.';
+        message = 'No device biometric enrolled.';
         return BiometricVerificationResult(
           verified: false,
           method: 'unavailable',
           errorMessage:
-              '$message A teacher can check in the student with the lecturer PIN.',
+              '$message Use the lecturer PIN to check in the student.',
         );
       }
       return BiometricVerificationResult(

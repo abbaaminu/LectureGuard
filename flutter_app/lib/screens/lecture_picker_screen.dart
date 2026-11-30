@@ -145,8 +145,8 @@ class _LecturePickerScreenState extends ConsumerState<LecturePickerScreen> {
         SnackBar(
           content: Text(
             result.syncedToCloud
-                ? 'Student enrolled. Device biometric verification saved; no biometric template is stored.'
-                : 'Student saved on this device; cloud sync is pending: ${result.syncError}',
+                ? 'Student enrolled after a teacher device check; no face data was captured.'
+                : 'Student saved on this device after a teacher device check; cloud sync is pending: ${result.syncError}',
           ),
         ),
       );
@@ -298,7 +298,7 @@ class _LecturePickerScreenState extends ConsumerState<LecturePickerScreen> {
                                     ),
                                     const SizedBox(height: 4),
                                     const Text(
-                                      'The device verifies an enrolled face or fingerprint. Only verification time and method are stored; biometric templates are not captured.',
+                                      'A teacher device check confirms a biometric registered on this device. It does not enroll or identify the student; no face data is captured.',
                                     ),
                                     const SizedBox(height: 8),
                                     OutlinedButton.icon(
@@ -315,7 +315,7 @@ class _LecturePickerScreenState extends ConsumerState<LecturePickerScreen> {
                                             )
                                           : const Icon(Icons.fingerprint),
                                       label: const Text(
-                                        'Verify & Enroll Student',
+                                        'Teacher Device Check & Enroll',
                                       ),
                                     ),
                                     const SizedBox(height: 8),

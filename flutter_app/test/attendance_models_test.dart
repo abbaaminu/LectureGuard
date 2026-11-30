@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lecture_guard/models/attendance_models.dart';
 
@@ -5,19 +7,26 @@ void main() {
   test(
       'student map round-trip preserves profile fields and normalizes initials',
       () {
-    const student = Student(
+    final student = Student(
       id: 'student-1',
       studentCode: 'STU-1',
       firstName: 'Élodie',
       lastName: 'Álvarez',
       gradeLevel: 11,
       homeroom: '11A',
+      faceEnrolledAt: DateTime.utc(2026, 11, 20, 9),
     );
 
     final restored = Student.fromMap(student.toMap());
 
     expect(restored.id, student.id);
     expect(restored.firstName, student.firstName);
+    expect(restored.faceEnrolledAt, student.faceEnrolledAt);
+    expect(student.toMap(), containsPair('face_enrolled_at', isNotNull));
+    expect(
+      student.toMap().keys,
+      isNot(contains('biometric_enrollment_method')),
+    );
     expect(restored.sortInitial, 'A');
     expect(
       const Student(
@@ -42,6 +51,8 @@ void main() {
       checkedInAt: DateTime(2026, 11, 20, 9, 15),
       biometricVerified: true,
       biometricMethod: 'face',
+      identityMethod: 'face_match',
+      matchScore: 0.94,
       overrideReason: 'Teacher corrected status',
       overrideBy: 'teacher-1',
       syncStatus: SyncStatus.failed,
@@ -58,9 +69,47 @@ void main() {
     expect(restored.overrideReason, 'Teacher corrected status');
     expect(restored.rowVersion, 7);
     expect(restored.attemptCount, 2);
+    expect(restored.identityMethod, 'face_match');
+    expect(restored.matchScore, 0.94);
     expect(restored.isLocked, isTrue);
     expect(
         restored.toSupabasePayload(), containsPair('override_by', 'teacher-1'));
+    expect(
+      restored.toSupabasePayload(),
+      containsPair('identity_method', 'face_match'),
+    );
+    expect(restored.toSupabasePayload(), containsPair('match_score', 0.94));
+  });
+
+  test('face template and consent maps preserve only their stored fields', () {
+    final template = FaceTemplate(
+      id: 'template-1',
+      studentId: 'student-1',
+      encryptedEmbedding: Uint8List.fromList([0xA1, 0xB2]),
+      encryptionNonce: Uint8List.fromList(List.filled(12, 3)),
+      encryptionMac: Uint8List.fromList(List.filled(16, 4)),
+      modelVersion: 'face-model-v1',
+      qualityScore: 0.91,
+      createdBy: 'teacher-1',
+      createdAt: DateTime.utc(2026, 11, 20),
+    );
+    final restoredTemplate = FaceTemplate.fromMap(template.toSqliteMap());
+    expect(restoredTemplate.encryptedEmbedding, [0xA1, 0xB2]);
+    expect(restoredTemplate.modelVersion, 'face-model-v1');
+    expect(restoredTemplate.qualityScore, 0.91);
+
+    final consent = StudentBiometricConsent(
+      id: 'consent-1',
+      studentId: 'student-1',
+      consentGivenBy: 'Guardian One',
+      consentType: 'guardian',
+      consentedAt: DateTime.utc(2026, 11, 20),
+    );
+    final restoredConsent =
+        StudentBiometricConsent.fromMap(consent.toSqliteMap());
+    expect(restoredConsent.consentGivenBy, 'Guardian One');
+    expect(restoredConsent.consentType, 'guardian');
+    expect(restoredConsent.withdrawnAt, isNull);
   });
 
   test('attendance record payload sends timestamps in UTC', () {

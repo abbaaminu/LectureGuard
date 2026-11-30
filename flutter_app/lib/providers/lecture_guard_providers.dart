@@ -749,14 +749,13 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
       throw ArgumentError('Student name and registration number are required.');
     }
 
-    final verification = await _biometrics.verifyStudentIdentity(
+    final verification = await _biometrics.verifyTeacherDevice(
       studentName: normalizedName,
       action: 'enroll',
     );
     if (!verification.verified) {
       throw StateError(
-        verification.errorMessage ??
-            'Biometric verification was not completed.',
+        verification.errorMessage ?? 'Teacher device check was not completed.',
       );
     }
 
@@ -766,8 +765,6 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
       studentCode: normalizedCode,
       firstName: nameParts.first,
       lastName: nameParts.skip(1).join(' '),
-      biometricEnrollmentCapturedAt: DateTime.now(),
-      biometricEnrollmentMethod: verification.method,
     );
     await _db.savePendingTeacherEnrollment(
       lectureId: lecture.id,
@@ -972,7 +969,7 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
       );
     }
 
-    final result = await _biometrics.verifyStudentIdentity(
+    final result = await _biometrics.verifyTeacherDevice(
       studentName: student.displayName,
     );
 
@@ -994,6 +991,7 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
       checkedInAt: now,
       biometricVerified: true,
       biometricMethod: result.method,
+      identityMethod: 'device_biometric',
       syncStatus: SyncStatus.pending,
       deviceRecordedAt: now,
     );
@@ -1016,12 +1014,23 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
   Future<void> teacherOverrideStatus({
     required Student student,
     required AttendanceStatus status,
+    String identityMethod = 'manual',
     String? reason,
   }) async {
     final session = state.activeSession;
     final lecture = state.activeLecture;
     if (session == null || lecture == null || session.endedAt != null) {
       throw StateError('There is no active attendance session.');
+    }
+    if (!const {
+      'teacher_pin_override',
+      'manual',
+    }.contains(identityMethod)) {
+      throw ArgumentError.value(
+        identityMethod,
+        'identityMethod',
+        'must be teacher_pin_override or manual',
+      );
     }
 
     final existing = state.recordsByStudentId[student.id];
@@ -1032,7 +1041,7 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     if (requiresReason &&
         (normalizedReason == null || normalizedReason.isEmpty)) {
       throw ArgumentError(
-        'A reason is required for excused, absent, or biometric overrides.',
+        'A reason is required for excused, absent, or device-check overrides.',
       );
     }
     final overrideBy = Supabase.instance.client.auth.currentUser?.id;
@@ -1054,6 +1063,7 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
               : null,
       biometricVerified: existing?.biometricVerified ?? false,
       biometricMethod: 'manual_override',
+      identityMethod: identityMethod,
       overrideReason: normalizedReason,
       overrideBy: overrideBy,
       syncStatus: SyncStatus.pending,

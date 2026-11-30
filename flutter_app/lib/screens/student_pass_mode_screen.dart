@@ -195,10 +195,10 @@ class _StudentPassModeScreenState extends ConsumerState<StudentPassModeScreen>
       context: context,
       barrierDismissible: false,
       builder: (context) => AlertDialog(
-        title: const Text('Biometrics unavailable'),
+        title: const Text('Teacher device check unavailable'),
         content: Text(
           biometricMessage ??
-              'No biometrics are enrolled. A teacher can check in this student with the lecturer PIN.',
+              'No device biometric is enrolled. Use the lecturer PIN to check in this student.',
         ),
         actions: [
           TextButton(
@@ -219,7 +219,7 @@ class _StudentPassModeScreenState extends ConsumerState<StudentPassModeScreen>
       pinService: ref.read(pinSecurityProvider),
       title: 'Teacher check-in override',
       message:
-          'Enter the lecturer PIN to check in ${student.displayName} without biometric verification.',
+          'Enter the lecturer PIN to check in ${student.displayName} without a teacher device check.',
       confirmLabel: 'Verify & Check In',
     );
     if (!verified || !mounted) return;
@@ -238,7 +238,9 @@ class _StudentPassModeScreenState extends ConsumerState<StudentPassModeScreen>
     await ref.read(lectureSessionProvider.notifier).teacherOverrideStatus(
           student: student,
           status: status,
-          reason: 'Lecturer PIN override because biometrics are unavailable.',
+          identityMethod: 'teacher_pin_override',
+          reason:
+              'Lecturer PIN override because the device check was unavailable.',
         );
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(

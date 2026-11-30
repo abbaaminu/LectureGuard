@@ -1,20 +1,27 @@
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 import '../models/attendance_models.dart';
+import 'face_template_encryption_service.dart';
 import 'student_roster.dart';
 import 'session_ids.dart';
 
 class LocalDatabaseService {
   static const _dbName = 'lecture_guard_v1.db';
-  static const _dbVersion = 10;
+  static const _dbVersion = 11;
 
   final DatabaseFactory _databaseFactory;
   final String? _databasePath;
+  final FaceTemplateEncryptionService _faceTemplateEncryption;
   Database? _db;
 
-  LocalDatabaseService({DatabaseFactory? factory, String? databasePath})
-      : _databaseFactory = factory ?? databaseFactory,
-        _databasePath = databasePath;
+  LocalDatabaseService({
+    DatabaseFactory? factory,
+    String? databasePath,
+    FaceTemplateEncryptionService? faceTemplateEncryption,
+  })  : _databaseFactory = factory ?? databaseFactory,
+        _databasePath = databasePath,
+        _faceTemplateEncryption =
+            faceTemplateEncryption ?? FaceTemplateEncryptionService();
 
   Future<Database> get database async {
     if (_db != null) return _db!;
@@ -97,26 +104,19 @@ class LocalDatabaseService {
       );
       final pendingStudent = await txn.query(
         'students',
-        columns: [
-          'biometric_enrollment_captured_at',
-          'biometric_enrollment_method',
-        ],
+        columns: ['face_enrolled_at'],
         where: 'id = ?',
         whereArgs: [pendingStudentId],
         limit: 1,
       );
       final canonicalRow = canonicalStudent.toMap();
       if (existing.isNotEmpty) {
-        canonicalRow['biometric_enrollment_captured_at'] ??=
-            existing.single['biometric_enrollment_captured_at'];
-        canonicalRow['biometric_enrollment_method'] ??=
-            existing.single['biometric_enrollment_method'];
+        canonicalRow['face_enrolled_at'] ??=
+            existing.single['face_enrolled_at'];
       }
       if (pendingStudent.isNotEmpty) {
-        canonicalRow['biometric_enrollment_captured_at'] ??=
-            pendingStudent.single['biometric_enrollment_captured_at'];
-        canonicalRow['biometric_enrollment_method'] ??=
-            pendingStudent.single['biometric_enrollment_method'];
+        canonicalRow['face_enrolled_at'] ??=
+            pendingStudent.single['face_enrolled_at'];
       }
       if (canonicalStudent.id == pendingStudentId || existing.isEmpty) {
         await txn.update(
@@ -201,8 +201,7 @@ class LocalDatabaseService {
             last_name TEXT NOT NULL,
             grade_level INTEGER,
             homeroom TEXT,
-            biometric_enrollment_captured_at TEXT,
-            biometric_enrollment_method TEXT
+            face_enrolled_at TEXT
           );
           ''');
 
@@ -278,6 +277,8 @@ class LocalDatabaseService {
             checked_in_at TEXT,
             biometric_verified INTEGER NOT NULL DEFAULT 0,
             biometric_method TEXT,
+            identity_method TEXT,
+            match_score REAL,
             override_reason TEXT,
             override_by TEXT,
             sync_status TEXT NOT NULL DEFAULT 'pending',
@@ -289,6 +290,7 @@ class LocalDatabaseService {
             UNIQUE(session_id, student_id)
           );
           ''');
+          await _createFaceIdentityTables(db);
 
           await db.execute('''
           CREATE TABLE school_settings (
@@ -407,8 +409,7 @@ class LocalDatabaseService {
                   last_name TEXT NOT NULL,
                   grade_level INTEGER,
                   homeroom TEXT,
-                  biometric_enrollment_captured_at TEXT,
-                  biometric_enrollment_method TEXT
+                  face_enrolled_at TEXT
                 );
               ''');
             } else {
@@ -423,8 +424,7 @@ class LocalDatabaseService {
                   last_name TEXT NOT NULL,
                   grade_level INTEGER,
                   homeroom TEXT,
-                  biometric_enrollment_captured_at TEXT,
-                  biometric_enrollment_method TEXT
+                  face_enrolled_at TEXT
                 );
               ''');
               await db.execute('''
@@ -478,9 +478,173 @@ class LocalDatabaseService {
               );
             }
           }
+          if (oldVersion < 11) {
+            final studentColumns =
+                await db.rawQuery('PRAGMA table_info(students);');
+            final hasLegacyEnrollmentColumns = studentColumns.any(
+              (column) =>
+                  column['name'] == 'biometric_enrollment_captured_at' ||
+                  column['name'] == 'biometric_enrollment_method',
+            );
+            if (hasLegacyEnrollmentColumns) {
+              // These values came from local_auth on the teacher's device, not
+              // face capture; preserve roster data but do not label them as
+              // student face enrollment.
+              await db.execute('ALTER TABLE students RENAME TO students_v10;');
+              await db.execute('''
+                CREATE TABLE students (
+                  id TEXT PRIMARY KEY,
+                  student_code TEXT NOT NULL UNIQUE,
+                  first_name TEXT NOT NULL,
+                  last_name TEXT NOT NULL,
+                  grade_level INTEGER,
+                  homeroom TEXT,
+                  face_enrolled_at TEXT
+                );
+              ''');
+              await db.execute('''
+                INSERT INTO students (
+                  id, student_code, first_name, last_name, grade_level, homeroom
+                )
+                SELECT id, student_code, first_name, last_name, grade_level, homeroom
+                FROM students_v10;
+              ''');
+              await db.execute('DROP TABLE students_v10;');
+            } else if (!studentColumns
+                .any((column) => column['name'] == 'face_enrolled_at')) {
+              await db.execute(
+                'ALTER TABLE students ADD COLUMN face_enrolled_at TEXT;',
+              );
+            }
+
+            final attendanceColumns = await db.rawQuery(
+              'PRAGMA table_info(attendance_records);',
+            );
+            if (!attendanceColumns
+                .any((column) => column['name'] == 'identity_method')) {
+              await db.execute(
+                'ALTER TABLE attendance_records ADD COLUMN identity_method TEXT;',
+              );
+            }
+            if (!attendanceColumns
+                .any((column) => column['name'] == 'match_score')) {
+              await db.execute(
+                'ALTER TABLE attendance_records ADD COLUMN match_score REAL;',
+              );
+            }
+            await db.execute(
+              'CREATE INDEX IF NOT EXISTS idx_students_alpha ON students(last_name COLLATE NOCASE, first_name COLLATE NOCASE);',
+            );
+            await _createFaceIdentityTables(db);
+          }
         },
       ),
     );
+  }
+
+  Future<void> _createFaceIdentityTables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS face_templates (
+        id TEXT PRIMARY KEY,
+        student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        encrypted_embedding BLOB NOT NULL,
+        encryption_nonce BLOB NOT NULL,
+        encryption_mac BLOB NOT NULL,
+        model_version TEXT NOT NULL,
+        quality_score REAL,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS student_biometric_consents (
+        id TEXT PRIMARY KEY,
+        student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+        consent_given_by TEXT NOT NULL,
+        consent_type TEXT NOT NULL CHECK (consent_type IN ('self', 'guardian')),
+        consented_at TEXT NOT NULL,
+        withdrawn_at TEXT
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_face_templates_student ON face_templates(student_id);',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_biometric_consents_student ON student_biometric_consents(student_id);',
+    );
+  }
+
+  Future<void> saveFaceTemplate({
+    required String id,
+    required String studentId,
+    required List<int> embedding,
+    required String modelVersion,
+    required String createdBy,
+    double? qualityScore,
+    DateTime? createdAt,
+  }) async {
+    final encrypted = await _faceTemplateEncryption.encrypt(embedding);
+    final template = FaceTemplate(
+      id: id,
+      studentId: studentId,
+      encryptedEmbedding: encrypted.ciphertext,
+      encryptionNonce: encrypted.nonce,
+      encryptionMac: encrypted.mac,
+      modelVersion: modelVersion,
+      qualityScore: qualityScore,
+      createdBy: createdBy,
+      createdAt: createdAt ?? DateTime.now().toUtc(),
+    );
+    await (await database).insert(
+      'face_templates',
+      template.toSqliteMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<FaceTemplate?> getFaceTemplate(String id) async {
+    final rows = await (await database).query(
+      'face_templates',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : FaceTemplate.fromMap(rows.single);
+  }
+
+  Future<List<int>?> getFaceTemplateEmbedding(String id) async {
+    final template = await getFaceTemplate(id);
+    if (template == null) return null;
+    return _faceTemplateEncryption.decrypt(
+      EncryptedFaceEmbedding(
+        ciphertext: template.encryptedEmbedding,
+        nonce: template.encryptionNonce,
+        mac: template.encryptionMac,
+      ),
+    );
+  }
+
+  Future<void> saveBiometricConsent(
+    StudentBiometricConsent consent,
+  ) async {
+    await (await database).insert(
+      'student_biometric_consents',
+      consent.toSqliteMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<StudentBiometricConsent>> getBiometricConsents(
+    String studentId,
+  ) async {
+    final rows = await (await database).query(
+      'student_biometric_consents',
+      where: 'student_id = ?',
+      whereArgs: [studentId],
+      orderBy: 'consented_at DESC',
+    );
+    return rows.map(StudentBiometricConsent.fromMap).toList();
   }
 
   Future<void> _createUserRoleCacheTable(DatabaseExecutor db) async {
@@ -555,20 +719,15 @@ class LocalDatabaseService {
       for (final student in students) {
         final cachedCapture = await txn.query(
           'students',
-          columns: [
-            'biometric_enrollment_captured_at',
-            'biometric_enrollment_method',
-          ],
+          columns: ['face_enrolled_at'],
           where: 'id = ?',
           whereArgs: [student.id],
           limit: 1,
         );
         final studentMap = student.toMap();
         if (cachedCapture.isNotEmpty) {
-          studentMap['biometric_enrollment_captured_at'] ??=
-              cachedCapture.single['biometric_enrollment_captured_at'];
-          studentMap['biometric_enrollment_method'] ??=
-              cachedCapture.single['biometric_enrollment_method'];
+          studentMap['face_enrolled_at'] ??=
+              cachedCapture.single['face_enrolled_at'];
         }
         batch.insert(
           'students',
@@ -710,9 +869,7 @@ class LocalDatabaseService {
         'last_name': student['last_name'],
         'grade_level': student['grade_level'],
         'homeroom': student['homeroom'],
-        'biometric_enrollment_captured_at':
-            student['biometric_enrollment_captured_at'],
-        'biometric_enrollment_method': student['biometric_enrollment_method'],
+        'face_enrolled_at': student['face_enrolled_at'],
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );

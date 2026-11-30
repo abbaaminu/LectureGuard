@@ -163,8 +163,8 @@ void main() {
 
     await tester.enterText(find.byType(TextField).first, 'Amina Bello');
     await tester.enterText(find.byType(TextField).last, 'REG-42');
-    await tester.ensureVisible(find.text('Verify & Enroll Student'));
-    await tester.tap(find.text('Verify & Enroll Student'));
+    await tester.ensureVisible(find.text('Teacher Device Check & Enroll'));
+    await tester.tap(find.text('Teacher Device Check & Enroll'));
     await _pumpUntilFound(
       tester,
       find.textContaining('Student saved on this device'),
@@ -173,10 +173,7 @@ void main() {
 
     expect(notifier.enrolledStudent?.displayName, 'Amina Bello');
     expect(notifier.enrolledStudent?.studentCode, 'REG-42');
-    expect(
-      notifier.enrolledStudent?.biometricEnrollmentMethod,
-      'fingerprint',
-    );
+    expect(notifier.enrolledStudent?.faceEnrolledAt, isNull);
 
     // The database uses real async I/O, so it must be awaited through
     // `runAsync`; awaiting it directly in the fake-async test zone leaves the
@@ -270,8 +267,6 @@ class _FakeLectureSessionNotifier extends LectureSessionNotifier {
       studentCode: studentCode,
       firstName: nameParts.first,
       lastName: nameParts.skip(1).join(' '),
-      biometricEnrollmentCapturedAt: DateTime.now(),
-      biometricEnrollmentMethod: 'fingerprint',
     );
     await database.savePendingTeacherEnrollment(
       lectureId: lecture.id,

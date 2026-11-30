@@ -11,13 +11,13 @@ class TeacherOverrideRequest {
 class TeacherOverrideDialog extends StatefulWidget {
   final String studentName;
   final AttendanceStatus initialStatus;
-  final bool overridingBiometricCheckIn;
+  final bool overridingDeviceCheckIn;
 
   const TeacherOverrideDialog({
     super.key,
     required this.studentName,
     required this.initialStatus,
-    required this.overridingBiometricCheckIn,
+    required this.overridingDeviceCheckIn,
   });
 
   @override
@@ -32,7 +32,7 @@ class _TeacherOverrideDialogState extends State<TeacherOverrideDialog> {
   bool get _requiresReason =>
       _status == AttendanceStatus.excused ||
       _status == AttendanceStatus.absent ||
-      widget.overridingBiometricCheckIn;
+      widget.overridingDeviceCheckIn;
 
   @override
   void dispose() {
@@ -91,9 +91,11 @@ class _TeacherOverrideDialogState extends State<TeacherOverrideDialog> {
               controller: _reasonController,
               maxLength: 240,
               decoration: InputDecoration(
-                labelText: _requiresReason ? 'Reason (required)' : 'Reason (optional)',
+                labelText:
+                    _requiresReason ? 'Reason (required)' : 'Reason (optional)',
                 border: const OutlineInputBorder(),
-                errorText: _showReasonError ? 'Enter a reason to continue.' : null,
+                errorText:
+                    _showReasonError ? 'Enter a reason to continue.' : null,
               ),
               onChanged: (_) {
                 if (_showReasonError) setState(() => _showReasonError = false);

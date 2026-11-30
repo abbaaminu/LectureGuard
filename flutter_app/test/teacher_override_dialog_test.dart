@@ -18,7 +18,7 @@ void main() {
                   builder: (_) => const TeacherOverrideDialog(
                     studentName: 'Amina Bello',
                     initialStatus: AttendanceStatus.present,
-                    overridingBiometricCheckIn: false,
+                    overridingDeviceCheckIn: false,
                   ),
                 );
               },
@@ -58,7 +58,7 @@ void main() {
                   builder: (_) => const TeacherOverrideDialog(
                     studentName: 'Amina Bello',
                     initialStatus: AttendanceStatus.present,
-                    overridingBiometricCheckIn: true,
+                    overridingDeviceCheckIn: true,
                   ),
                 );
               },
@@ -95,7 +95,7 @@ void main() {
                   builder: (_) => const TeacherOverrideDialog(
                     studentName: 'Amina Bello',
                     initialStatus: AttendanceStatus.present,
-                    overridingBiometricCheckIn: false,
+                    overridingDeviceCheckIn: false,
                   ),
                 );
               },

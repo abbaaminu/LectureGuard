@@ -233,7 +233,7 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
       builder: (context) => TeacherOverrideDialog(
         studentName: student.fullName,
         initialStatus: record?.status ?? AttendanceStatus.absent,
-        overridingBiometricCheckIn: record?.biometricVerified == true,
+        overridingDeviceCheckIn: record?.identityMethod == 'device_biometric',
       ),
     );
     if (request == null) return;
@@ -506,6 +506,13 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
                 final student = state.roster[idx];
                 final record = state.recordsByStudentId[student.id];
                 final status = record?.status ?? AttendanceStatus.absent;
+                final identityLabel = switch (record?.identityMethod) {
+                  'face_match' => 'Face match',
+                  'device_biometric' => 'Teacher device check',
+                  'teacher_pin_override' => 'Teacher PIN override',
+                  'manual' => 'Manual',
+                  _ => 'Pending / Manual',
+                };
 
                 return Container(
                   decoration: const BoxDecoration(
@@ -517,7 +524,7 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
                   child: ListTile(
                     title: Text(student.fullName),
                     subtitle: Text(
-                      '${student.studentCode} · ${record?.biometricVerified == true ? "Biometric Verified" : "Pending / Manual"}',
+                      '${student.studentCode} · $identityLabel',
                     ),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,

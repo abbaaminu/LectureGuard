@@ -189,7 +189,7 @@ class _AdminAnalyticsScreenState extends ConsumerState<AdminAnalyticsScreen> {
               .from('attendance_records')
               .select(
                 'id, session_id, lecture_id, student_id, status, '
-                'checked_in_at, biometric_verified, biometric_method, '
+                'checked_in_at, identity_method, match_score, biometric_verified, '
                 'override_reason, device_recorded_at',
               )
               .order('device_recorded_at', ascending: false)
@@ -1022,10 +1022,18 @@ class _AdminAnalyticsScreenState extends ConsumerState<AdminAnalyticsScreen> {
   String _schoolRecordSubtitle(Map<String, dynamic> row) {
     switch (_schoolRecordKind) {
       case _SchoolRecordKind.attendanceRecords:
+        final identityLabel = switch (row['identity_method'] as String?) {
+          'face_match' => 'Face match',
+          'device_biometric' => 'Teacher device check',
+          'teacher_pin_override' => 'Teacher PIN override',
+          'manual' => 'Manual',
+          _ when row['biometric_verified'] == true => 'Legacy device check',
+          _ => 'Not recorded',
+        };
         return 'Session ${row['session_id']} · lecture ${row['lecture_id']} · '
             'checked in ${row['checked_in_at'] ?? 'not checked in'} · '
-            'biometric ${row['biometric_verified'] == true ? 'verified' : 'not verified'}'
-            '${row['biometric_method'] == null ? '' : ' (${row['biometric_method']})'}'
+            'identity: $identityLabel'
+            '${row['match_score'] == null ? '' : ' · match score ${row['match_score']}'}'
             '${row['override_reason'] == null ? '' : ' · override: ${row['override_reason']}'}';
       case _SchoolRecordKind.sessions:
         return 'Teacher ${row['teacher_id']} · started ${row['started_at']} · '
