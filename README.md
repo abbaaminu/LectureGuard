@@ -61,6 +61,9 @@ Apply these SQL files in order using the Supabase CLI or SQL editor:
    per-student face-template tables, adds identity-method attendance fields, and
    limits raw templates to assigned teachers. Face capture and matching are
    not implemented by this migration.
+10. `supabase/migrations/010_teacher_revoke_student_face_templates.sql` —
+    allows an assigned teacher to revoke a student's active face templates
+    without granting direct template updates.
 
 ### Creating staff logins
 
@@ -131,13 +134,13 @@ identify which student supplied the biometric. Check-in records classify this
 as `identity_method = 'device_biometric'` and the teacher UI calls it a
 **Teacher device check**—not student biometric verification.
 
-Teacher enrollment currently requires that device check, but it does not
-enroll a student's face and does not populate `face_enrolled_at`. The database
-and local SQLite schema now prepare consent and face-template storage. Local
-embeddings are encrypted with AES-GCM using a random key in
-`flutter_secure_storage`; no camera capture, face embedding, or face matching
-code is implemented yet. Pass Mode remains an assisted attendance workflow,
-not proof of student identity.
+Student face enrollment is an explicit, consent-gated teacher action. Images
+are processed in memory and not retained; only normalized SFace embeddings
+are stored, encrypted with AES-GCM in SQLite. The approved OpenCV Zoo SFace
+ONNX model is for internal pilot/development only. Its model-directory license
+is Apache 2.0, but its training-data provenance is unconfirmed; commercial
+release is blocked pending a separate training-data rights review. Pass Mode
+remains an assisted attendance workflow, not proof of student identity.
 
 On iPhone and iPad, Guided Access must be enabled and started by the device
 operator, or a school MDM must apply supervised Single App Mode. Pass Mode
@@ -156,13 +159,13 @@ for Pass Mode check-in today.
 | Student-entered PIN bound to the student id | After the roster tap, the student types a short PIN that is bound to their student id (`students.id`). | Knowledge of a secret tied to one student. | Not implemented. The PIN in the app is the lecturer/admin exit and override PIN (`PinSecurityService`), never a student credential. |
 | One device per student (BYOD) | Each student signs in on their own phone and checks themselves in; the session is scoped to their account. | Account possession. | Partially implemented. An admin-linked student account can sign in to a read-only **My Attendance** history; self check-in is not implemented. Pass Mode remains a shared invigilator tablet. |
 | Teacher attestation | The invigilator taps the student on the roster and confirms the check-in. | The invigilator's judgement, recorded as `override_by` + `override_reason`. | **Implemented.** The check-in records a `device_biometric` teacher-device check, not the student's identity; the lecturer PIN can authorize an override when the device check is unavailable. |
-| Per-student face enrolment | Each student's face is enrolled once, then matched at check-in. | Biometric identity of that student. | **Schema prepared only.** Consent and encrypted-template storage are defined, but no camera capture, face enrollment, or matching is implemented. |
+| Per-student face enrolment | Each student's face is enrolled with recorded consent and matched at check-in. | Biometric identity of that student. | **Enrollment implemented for internal pilot.** Enrollment stores encrypted templates locally and queues them for sync. Matching is not implemented. Model commercialization is blocked pending training-data rights review. |
 
 **Implemented today: teacher attestation.** A roster tap plus a teacher device
 check (or lecturer-PIN override with a stored reason) is an
 invigilator-attested check-in, not proof of student identity. QR/NFC, student
-PIN, and BYOD self-check-in remain unimplemented; face identity has storage
-schema only.
+PIN, and BYOD self-check-in remain unimplemented. Face enrollment now captures
+consented samples and stores encrypted templates; face matching is not enabled.
 
 ## Pass Mode device lockdown
 

@@ -27,6 +27,10 @@ dependencies:
   fl_chart: 0.70.2
   share_plus: 10.1.4
   diacritic: ^0.1.6
+  camera: ^0.12.2
+  google_mlkit_face_detection: ^1.0.3
+  image: ^4.13.1
+  flutter_onnxruntime: ^1.10.0
 
 dev_dependencies:
   flutter_test:
@@ -41,3 +45,4 @@ flutter:
     - assets/fonts/Roboto-Regular.ttf
     - assets/fonts/Roboto-Bold.ttf
     - assets/branding/app_icon.png
+    - assets/models/face_recognition_sface_2021dec.onnx

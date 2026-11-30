@@ -500,7 +500,7 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
           Expanded(
             child: ListView.builder(
               padding: const EdgeInsets.symmetric(horizontal: 16),
-              itemExtent: 72,
+              itemExtent: 88,
               itemCount: state.roster.length,
               itemBuilder: (context, idx) {
                 final student = state.roster[idx];
@@ -524,7 +524,8 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
                   child: ListTile(
                     title: Text(student.fullName),
                     subtitle: Text(
-                      '${student.studentCode} · $identityLabel',
+                      '${student.studentCode} · $identityLabel · '
+                      '${student.faceEnrolledAt == null ? 'Not enrolled' : 'Face enrolled'}',
                     ),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,

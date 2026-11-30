@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/attendance_models.dart';
 import '../providers/lecture_guard_providers.dart';
+import 'face_enrollment_roster_screen.dart';
 
 class LecturePickerScreen extends ConsumerStatefulWidget {
   const LecturePickerScreen({super.key});
@@ -104,6 +105,30 @@ class _LecturePickerScreenState extends ConsumerState<LecturePickerScreen> {
       if (mounted) {
         setState(() => _rosterError = error);
       }
+    }
+  }
+
+  Future<void> _manageFaceEnrollment() async {
+    final lecture = _selectedLecture;
+    if (lecture == null) return;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => FaceEnrollmentRosterScreen(
+          lecture: lecture,
+          students: _selectedRoster,
+          database: ref.read(localDatabaseProvider),
+          teacherId: lecture.teacherId,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    try {
+      final roster = await ref
+          .read(localDatabaseProvider)
+          .getAlphabeticalRoster(lecture.id);
+      setState(() => _selectedRoster = roster);
+    } catch (error) {
+      setState(() => _rosterError = error);
     }
   }
 
@@ -317,6 +342,17 @@ class _LecturePickerScreenState extends ConsumerState<LecturePickerScreen> {
                                       label: const Text(
                                         'Teacher Device Check & Enroll',
                                       ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    OutlinedButton.icon(
+                                      onPressed:
+                                          _loadingRoster || _rosterError != null
+                                              ? null
+                                              : _manageFaceEnrollment,
+                                      icon: const Icon(
+                                          Icons.face_retouching_natural),
+                                      label:
+                                          const Text('Manage face enrolment'),
                                     ),
                                     const SizedBox(height: 8),
                                     FilledButton(

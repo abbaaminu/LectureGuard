@@ -1,5 +1,6 @@
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
+import 'package:uuid/uuid.dart';
 import '../models/attendance_models.dart';
 import 'face_template_encryption_service.dart';
 import 'student_roster.dart';
@@ -7,7 +8,7 @@ import 'session_ids.dart';
 
 class LocalDatabaseService {
   static const _dbName = 'lecture_guard_v1.db';
-  static const _dbVersion = 11;
+  static const _dbVersion = 12;
 
   final DatabaseFactory _databaseFactory;
   final String? _databasePath;
@@ -118,14 +119,41 @@ class LocalDatabaseService {
         canonicalRow['face_enrolled_at'] ??=
             pendingStudent.single['face_enrolled_at'];
       }
-      if (canonicalStudent.id == pendingStudentId || existing.isEmpty) {
+      if (canonicalStudent.id == pendingStudentId) {
         await txn.update(
           'students',
           canonicalRow,
           where: 'id = ?',
           whereArgs: [pendingStudentId],
         );
+      } else if (existing.isEmpty) {
+        await txn.update(
+          'students',
+          {'student_code': 'pending-$pendingStudentId'},
+          where: 'id = ?',
+          whereArgs: [pendingStudentId],
+        );
+        await txn.insert(
+          'students',
+          canonicalRow,
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        await _moveFaceIdentityRows(
+          txn,
+          oldStudentId: pendingStudentId,
+          newStudentId: canonicalStudent.id,
+        );
+        await txn.delete(
+          'students',
+          where: 'id = ?',
+          whereArgs: [pendingStudentId],
+        );
       } else {
+        await _moveFaceIdentityRows(
+          txn,
+          oldStudentId: pendingStudentId,
+          newStudentId: canonicalStudent.id,
+        );
         await txn.delete(
           'students',
           where: 'id = ?',
@@ -176,6 +204,59 @@ class LocalDatabaseService {
         whereArgs: [lectureId, pendingStudentId],
       );
     });
+  }
+
+  Future<void> _moveFaceIdentityRows(
+    DatabaseExecutor txn, {
+    required String oldStudentId,
+    required String newStudentId,
+  }) async {
+    final existingTemplates = await txn.query(
+      'face_templates',
+      columns: ['id'],
+      where: 'student_id = ? AND revoked_at IS NULL',
+      whereArgs: [newStudentId],
+    );
+    final now = DateTime.now().toUtc().toIso8601String();
+    for (final template in existingTemplates) {
+      final templateId = template['id'] as String;
+      await _queueFaceIdentityOperation(
+        txn,
+        operation: 'revoke',
+        studentId: newStudentId,
+        templateId: templateId,
+        createdAt: now,
+      );
+      await txn.update(
+        'face_templates',
+        {'revoked_at': now},
+        where: 'id = ?',
+        whereArgs: [templateId],
+      );
+      await txn.delete(
+        'face_templates',
+        where: 'id = ?',
+        whereArgs: [templateId],
+      );
+    }
+    await txn.update(
+      'face_templates',
+      {'student_id': newStudentId},
+      where: 'student_id = ?',
+      whereArgs: [oldStudentId],
+    );
+    await txn.update(
+      'student_biometric_consents',
+      {'student_id': newStudentId},
+      where: 'student_id = ?',
+      whereArgs: [oldStudentId],
+    );
+    await txn.update(
+      'pending_face_identity_sync',
+      {'student_id': newStudentId},
+      where: 'student_id = ?',
+      whereArgs: [oldStudentId],
+    );
   }
 
   Future<Database> _initDatabase() async {
@@ -537,6 +618,9 @@ class LocalDatabaseService {
             );
             await _createFaceIdentityTables(db);
           }
+          if (oldVersion < 12) {
+            await _createPendingFaceIdentitySyncTable(db);
+          }
         },
       ),
     );
@@ -573,6 +657,27 @@ class LocalDatabaseService {
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_biometric_consents_student ON student_biometric_consents(student_id);',
     );
+    await _createPendingFaceIdentitySyncTable(db);
+  }
+
+  Future<void> _createPendingFaceIdentitySyncTable(
+    DatabaseExecutor db,
+  ) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS pending_face_identity_sync (
+        id TEXT PRIMARY KEY,
+        operation TEXT NOT NULL CHECK (operation IN ('template', 'consent', 'revoke')),
+        student_id TEXT NOT NULL,
+        template_id TEXT,
+        consent_id TEXT,
+        created_at TEXT NOT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_pending_face_identity_created ON pending_face_identity_sync(created_at);',
+    );
   }
 
   Future<void> saveFaceTemplate({
@@ -596,17 +701,101 @@ class LocalDatabaseService {
       createdBy: createdBy,
       createdAt: createdAt ?? DateTime.now().toUtc(),
     );
-    await (await database).insert(
-      'face_templates',
-      template.toSqliteMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    final db = await database;
+    await db.transaction((txn) async {
+      final previousTemplates = await txn.query(
+        'face_templates',
+        columns: ['id'],
+        where: 'student_id = ? AND revoked_at IS NULL',
+        whereArgs: [studentId],
+      );
+      final now = DateTime.now().toUtc().toIso8601String();
+      for (final previous in previousTemplates) {
+        final previousId = previous['id'] as String;
+        await _queueFaceIdentityOperation(
+          txn,
+          operation: 'revoke',
+          studentId: studentId,
+          templateId: previousId,
+          createdAt: now,
+        );
+        await txn.update(
+          'face_templates',
+          {'revoked_at': now},
+          where: 'id = ?',
+          whereArgs: [previousId],
+        );
+        await txn.delete(
+          'face_templates',
+          where: 'id = ?',
+          whereArgs: [previousId],
+        );
+      }
+      await txn.insert(
+        'face_templates',
+        template.toSqliteMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await _queueFaceIdentityOperation(
+        txn,
+        operation: 'template',
+        studentId: studentId,
+        templateId: id,
+        createdAt: now,
+      );
+      await txn.update(
+        'students',
+        {'face_enrolled_at': template.createdAt.toIso8601String()},
+        where: 'id = ?',
+        whereArgs: [studentId],
+      );
+    });
+  }
+
+  Future<void> deleteStudentFaceData(String studentId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final activeTemplates = await txn.query(
+        'face_templates',
+        columns: ['id'],
+        where: 'student_id = ? AND revoked_at IS NULL',
+        whereArgs: [studentId],
+      );
+      final now = DateTime.now().toUtc().toIso8601String();
+      for (final template in activeTemplates) {
+        final templateId = template['id'] as String;
+        await txn.update(
+          'face_templates',
+          {'revoked_at': now},
+          where: 'id = ?',
+          whereArgs: [templateId],
+        );
+        await _queueFaceIdentityOperation(
+          txn,
+          operation: 'revoke',
+          studentId: studentId,
+          templateId: templateId,
+          createdAt: now,
+        );
+        await txn.delete(
+          'face_templates',
+          where: 'id = ?',
+          whereArgs: [templateId],
+        );
+      }
+      await txn.update(
+        'students',
+        {'face_enrolled_at': null},
+        where: 'id = ?',
+        whereArgs: [studentId],
+      );
+    });
   }
 
   Future<FaceTemplate?> getFaceTemplate(String id) async {
     final rows = await (await database).query(
       'face_templates',
-      where: 'id = ?',
+      where: 'id = ? AND revoked_at IS NULL',
       whereArgs: [id],
       limit: 1,
     );
@@ -628,10 +817,90 @@ class LocalDatabaseService {
   Future<void> saveBiometricConsent(
     StudentBiometricConsent consent,
   ) async {
-    await (await database).insert(
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.insert(
+        'student_biometric_consents',
+        consent.toSqliteMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await _queueFaceIdentityOperation(
+        txn,
+        operation: 'consent',
+        studentId: consent.studentId,
+        consentId: consent.id,
+        createdAt: consent.consentedAt.toUtc().toIso8601String(),
+      );
+    });
+  }
+
+  Future<void> _queueFaceIdentityOperation(
+    DatabaseExecutor db, {
+    required String operation,
+    required String studentId,
+    required String createdAt,
+    String? templateId,
+    String? consentId,
+  }) async {
+    await db.insert(
+      'pending_face_identity_sync',
+      {
+        'id': const Uuid().v4(),
+        'operation': operation,
+        'student_id': studentId,
+        'template_id': templateId,
+        'consent_id': consentId,
+        'created_at': createdAt,
+      },
+    );
+  }
+
+  Future<List<Map<String, Object?>>> getPendingFaceIdentitySync({
+    int limit = 50,
+  }) async {
+    return (await database).query(
+      'pending_face_identity_sync',
+      orderBy: '''
+        created_at ASC,
+        CASE operation
+          WHEN 'revoke' THEN 0
+          WHEN 'consent' THEN 1
+          ELSE 2
+        END ASC
+      ''',
+      limit: limit,
+    );
+  }
+
+  Future<StudentBiometricConsent?> getBiometricConsent(String id) async {
+    final rows = await (await database).query(
       'student_biometric_consents',
-      consent.toSqliteMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : StudentBiometricConsent.fromMap(rows.single);
+  }
+
+  Future<void> acknowledgeFaceIdentitySync(String operationId) async {
+    await (await database).delete(
+      'pending_face_identity_sync',
+      where: 'id = ?',
+      whereArgs: [operationId],
+    );
+  }
+
+  Future<void> markFaceIdentitySyncError({
+    required String operationId,
+    required String error,
+  }) async {
+    await (await database).rawUpdate(
+      '''
+      UPDATE pending_face_identity_sync
+      SET attempt_count = attempt_count + 1, last_error = ?
+      WHERE id = ?
+      ''',
+      [error, operationId],
     );
   }
 
@@ -1362,7 +1631,8 @@ class LocalDatabaseService {
       '''
       SELECT
         (SELECT COUNT(*) FROM attendance_records WHERE sync_status != ?) +
-        (SELECT COUNT(*) FROM pending_teacher_enrollments) AS cnt
+        (SELECT COUNT(*) FROM pending_teacher_enrollments) +
+        (SELECT COUNT(*) FROM pending_face_identity_sync) AS cnt
       ''',
       [SyncStatus.synced.name],
     );
@@ -1393,7 +1663,8 @@ class LocalDatabaseService {
         (SELECT COUNT(*) FROM attendance_sessions
           WHERE submitted_to_cloud_at IS NOT NULL
             AND submitted_to_cloud_synced = 0) +
-        (SELECT COUNT(*) FROM pending_teacher_enrollments) AS cnt
+        (SELECT COUNT(*) FROM pending_teacher_enrollments) +
+        (SELECT COUNT(*) FROM pending_face_identity_sync) AS cnt
     ''', [SyncStatus.synced.name, SyncStatus.synced.name]);
     return Sqflite.firstIntValue(rows) ?? 0;
   }

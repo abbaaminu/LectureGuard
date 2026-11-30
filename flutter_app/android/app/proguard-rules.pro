@@ -29,3 +29,5 @@
 # Room and WorkManager read generic signatures and annotations reflectively.
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod
 
+-keep class ai.onnxruntime.** { *; }
+

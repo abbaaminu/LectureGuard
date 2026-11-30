@@ -52,6 +52,7 @@ GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated;
 \ir ../migrations/007_teacher_update_own_lecture_schedule.sql
 \ir ../migrations/008_teacher_enrollment_and_staff_scope.sql
 \ir ../migrations/009_student_face_identity.sql
+\ir ../migrations/010_teacher_revoke_student_face_templates.sql
 
 DO $$
 BEGIN
@@ -157,8 +158,18 @@ BEGIN
        'anon',
        'public.admin_revoke_student_face_templates(uuid)',
        'EXECUTE'
+     )
+     OR NOT has_function_privilege(
+       'authenticated',
+       'public.teacher_revoke_student_face_templates(uuid)',
+       'EXECUTE'
+     )
+     OR has_function_privilege(
+       'anon',
+       'public.teacher_revoke_student_face_templates(uuid)',
+       'EXECUTE'
      ) THEN
-    RAISE EXCEPTION 'admin face-template revocation has unexpected privileges';
+    RAISE EXCEPTION 'face-template revocation has unexpected function privileges';
   END IF;
   IF NOT has_function_privilege(
        'authenticated',
@@ -570,6 +581,40 @@ BEGIN
      OR (SELECT count(*) FROM public.student_biometric_consents) <> 2 THEN
     RAISE EXCEPTION 'teacher could not read own enrolled student biometrics';
   END IF;
+  IF (SELECT face_enrolled_at FROM public.students
+      WHERE id = '10000000-0000-0000-0000-000000000001') IS NULL THEN
+    RAISE EXCEPTION 'face enrollment timestamp was not synchronized';
+  END IF;
+  IF public.teacher_revoke_student_face_templates(
+       '10000000-0000-0000-0000-000000000001'
+     ) <> 2 THEN
+    RAISE EXCEPTION 'assigned teacher could not revoke their student''s templates';
+  END IF;
+  IF (SELECT face_enrolled_at FROM public.students
+      WHERE id = '10000000-0000-0000-0000-000000000001') IS NOT NULL THEN
+    RAISE EXCEPTION 'revoking all face templates did not clear enrollment time';
+  END IF;
+  INSERT INTO public.student_face_templates (
+    id, student_id, embedding, model_version, created_by
+  )
+  VALUES
+    ('40000000-0000-0000-0000-000000000004',
+     '10000000-0000-0000-0000-000000000001',
+     decode('0d0e', 'hex'), 'test-model-v1', auth.uid()),
+    ('40000000-0000-0000-0000-000000000005',
+     '10000000-0000-0000-0000-000000000001',
+     decode('0f10', 'hex'), 'test-model-v1', auth.uid());
+  IF (SELECT face_enrolled_at FROM public.students
+      WHERE id = '10000000-0000-0000-0000-000000000001') IS NULL THEN
+    RAISE EXCEPTION 're-enrolling a face did not restore enrollment time';
+  END IF;
+  BEGIN
+    PERFORM public.teacher_revoke_student_face_templates(
+      '10000000-0000-0000-0000-000000000002'
+    );
+    RAISE EXCEPTION 'teacher revoked a student outside their assigned lecture';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
   BEGIN
     INSERT INTO public.student_face_templates (
       student_id, embedding, model_version, created_by

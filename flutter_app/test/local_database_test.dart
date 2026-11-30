@@ -139,7 +139,7 @@ void main() {
     });
 
     final db = await service.database;
-    expect(await db.getVersion(), 11);
+    expect(await db.getVersion(), 12);
     final studentColumns = await db.rawQuery('PRAGMA table_info(students);');
     final studentColumnNames =
         studentColumns.map((column) => column['name']).toList();
@@ -209,11 +209,123 @@ void main() {
 
     final row = (await db.query('face_templates')).single;
     final ciphertext = row['encrypted_embedding'] as List<int>;
-    expect(ciphertext, isNot(embedding));
+    expect(ciphertext, isNot(orderedEquals(embedding)));
     expect((row['encryption_nonce'] as List<int>), hasLength(12));
     expect((row['encryption_mac'] as List<int>), hasLength(16));
     expect(keyStorage.value, isNotNull);
     expect(await service.getFaceTemplateEmbedding('template-face'), embedding);
+  });
+
+  test(
+      'offline face data follows a student when cloud enrollment canonicalizes id',
+      () async {
+    final service = LocalDatabaseService(
+      factory: databaseFactoryFfi,
+      databasePath: inMemoryDatabasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: _MemoryFaceTemplateKeyStorage(),
+      ),
+    );
+    addTearDown(service.close);
+    final pendingStudent = Student(
+      id: 'pending-student-id',
+      studentCode: 'FACE-2',
+      firstName: 'Offline',
+      lastName: 'Student',
+    );
+    await service.savePendingTeacherEnrollment(
+      lectureId: 'lecture-face',
+      teacherId: 'teacher-face',
+      student: pendingStudent,
+    );
+    await service.saveBiometricConsent(
+      StudentBiometricConsent(
+        id: 'consent-face',
+        studentId: pendingStudent.id,
+        consentGivenBy: 'Offline Student',
+        consentType: 'self',
+        consentedAt: DateTime.utc(2026, 11, 30),
+      ),
+    );
+    await service.saveFaceTemplate(
+      id: 'template-offline-face',
+      studentId: pendingStudent.id,
+      embedding: List<int>.filled(128, 7),
+      modelVersion: 'face-model-v1',
+      createdBy: 'teacher-face',
+    );
+
+    await service.acknowledgeTeacherEnrollment(
+      lectureId: 'lecture-face',
+      pendingStudentId: pendingStudent.id,
+      canonicalStudent: const Student(
+        id: 'canonical-student-id',
+        studentCode: 'FACE-2',
+        firstName: 'Offline',
+        lastName: 'Student',
+      ),
+    );
+
+    final templates = await (await service.database).query('face_templates');
+    final consents =
+        await (await service.database).query('student_biometric_consents');
+    final queued = await service.getPendingFaceIdentitySync();
+    expect(templates.single['student_id'], 'canonical-student-id');
+    expect(consents.single['student_id'], 'canonical-student-id');
+    expect(
+      queued.every(
+          (operation) => operation['student_id'] == 'canonical-student-id'),
+      isTrue,
+    );
+    expect(
+      (await service.getAlphabeticalRoster('lecture-face')).single.id,
+      'canonical-student-id',
+    );
+  });
+
+  test(
+      're-enrollment syncs the old-template revocation before the new template',
+      () async {
+    final service = LocalDatabaseService(
+      factory: databaseFactoryFfi,
+      databasePath: inMemoryDatabasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: _MemoryFaceTemplateKeyStorage(),
+      ),
+    );
+    addTearDown(service.close);
+    final db = await service.database;
+    await db.insert('students', {
+      'id': 'student-reenroll',
+      'student_code': 'FACE-3',
+      'first_name': 'Re',
+      'last_name': 'Enroll',
+    });
+    await service.saveFaceTemplate(
+      id: 'template-old',
+      studentId: 'student-reenroll',
+      embedding: List<int>.filled(128, 1),
+      modelVersion: 'face-model-v1',
+      createdBy: 'teacher-face',
+    );
+    final initialOperations = await service.getPendingFaceIdentitySync();
+    for (final operation in initialOperations) {
+      await service.acknowledgeFaceIdentitySync(operation['id'] as String);
+    }
+
+    await service.saveFaceTemplate(
+      id: 'template-new',
+      studentId: 'student-reenroll',
+      embedding: List<int>.filled(128, 2),
+      modelVersion: 'face-model-v1',
+      createdBy: 'teacher-face',
+    );
+
+    final operations = await service.getPendingFaceIdentitySync();
+    expect(
+      operations.map((operation) => operation['operation']),
+      ['revoke', 'template'],
+    );
   });
 }
 

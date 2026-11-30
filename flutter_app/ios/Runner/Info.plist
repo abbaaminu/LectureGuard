@@ -18,6 +18,8 @@
 	<string>LectureGuard</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>LectureGuard uses Face ID to verify a student before recording attendance.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>LectureGuard uses the camera to enrol a student's face after recorded consent.</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

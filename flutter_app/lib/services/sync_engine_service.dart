@@ -214,6 +214,7 @@ class SyncEngineService {
       final teacherId = _currentUserId;
       if (teacherId != null) {
         errors.addAll(await syncPendingTeacherEnrollments(teacherId));
+        errors.addAll(await syncPendingFaceIdentityData(teacherId));
       }
 
       final pendingSessions = await _localDb.getPendingSyncSessions();
@@ -462,6 +463,7 @@ class SyncEngineService {
         errors.add('Connection lost before teacher student enrollment sync.');
         break;
       }
+
       try {
         final result = await _supabase.rpc(
           'teacher_enroll_student',
@@ -504,6 +506,96 @@ class SyncEngineService {
     await _refreshPendingTimer();
     return errors;
   }
+
+  Future<List<String>> syncPendingFaceIdentityData(String teacherId) async {
+    final errors = <String>[];
+    final operations = await _localDb.getPendingFaceIdentitySync(
+      limit: batchChunkSize,
+    );
+    for (final operation in operations) {
+      final operationId = operation['id'] as String;
+      final type = operation['operation'] as String;
+      try {
+        if (type == 'template') {
+          final template = await _localDb.getFaceTemplate(
+            operation['template_id'] as String,
+          );
+          if (template == null) {
+            throw StateError(
+                'The queued face template is no longer available.');
+          }
+          final existing = await _supabase
+              .from('student_face_templates')
+              .select('id')
+              .eq('id', template.id)
+              .maybeSingle()
+              .timeout(const Duration(seconds: 15));
+          if (existing == null) {
+            final envelope = <int>[
+              76,
+              71,
+              69,
+              49,
+              ...template.encryptionNonce,
+              ...template.encryptionMac,
+              ...template.encryptedEmbedding,
+            ];
+            await _supabase.from('student_face_templates').insert({
+              'id': template.id,
+              'student_id': template.studentId,
+              'embedding': '\\x${_hex(envelope)}',
+              'model_version': template.modelVersion,
+              'quality_score': template.qualityScore,
+              'created_by': template.createdBy ?? teacherId,
+              'created_at': template.createdAt.toUtc().toIso8601String(),
+            }).timeout(const Duration(seconds: 15));
+          }
+        } else if (type == 'consent') {
+          final consent = await _localDb.getBiometricConsent(
+            operation['consent_id'] as String,
+          );
+          if (consent == null) {
+            throw StateError(
+                'The queued consent record is no longer available.');
+          }
+          final existing = await _supabase
+              .from('student_biometric_consents')
+              .select('id')
+              .eq('id', consent.id)
+              .maybeSingle()
+              .timeout(const Duration(seconds: 15));
+          if (existing == null) {
+            await _supabase.from('student_biometric_consents').insert({
+              'id': consent.id,
+              'student_id': consent.studentId,
+              'consent_given_by': consent.consentGivenBy,
+              'consent_type': consent.consentType,
+              'consented_at': consent.consentedAt.toUtc().toIso8601String(),
+            }).timeout(const Duration(seconds: 15));
+          }
+        } else if (type == 'revoke') {
+          await _supabase.rpc(
+            'teacher_revoke_student_face_templates',
+            params: {'p_student_id': operation['student_id']},
+          ).timeout(const Duration(seconds: 15));
+        } else {
+          throw StateError('Unsupported face identity sync operation: $type');
+        }
+        await _localDb.acknowledgeFaceIdentitySync(operationId);
+      } catch (error) {
+        final message = 'Face identity $type sync failed: $error';
+        await _localDb.markFaceIdentitySyncError(
+          operationId: operationId,
+          error: message,
+        );
+        errors.add(message);
+      }
+    }
+    return errors;
+  }
+
+  String _hex(List<int> bytes) =>
+      bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
 
   Future<int> _getPendingSyncWorkCount() async {
     var pending = await _localDb.getPendingSyncWorkCount();
