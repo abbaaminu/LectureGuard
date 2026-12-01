@@ -61,22 +61,93 @@ class FaceVerificationConfig {
   static const defaults = FaceVerificationConfig();
 }
 
+/// How a student's identity is established when they appear for attendance.
+///
+/// This policy is stored on the invigilator device, not in the cloud. The
+/// student's attendance record still carries the method actually used for that
+/// check-in, so changing the policy later never rewrites historical evidence.
+enum IdentityMode {
+  /// The student taps their name and the lecturer confirms the identity. This
+  /// is the default and works without a camera or face model.
+  teacherAttested(
+    storageValue: 'teacher_attested',
+    label: 'Teacher attested',
+    description:
+        'Student taps their name and the lecturer confirms. No camera needed.',
+  ),
+
+  /// Face verification is used when the model and a template are available.
+  /// Students without a usable template fall back to lecturer attestation.
+  facePreferred(
+    storageValue: 'face_preferred',
+    label: 'Face preferred',
+    description:
+        'Use a face template when available; otherwise the lecturer confirms.',
+  ),
+
+  /// Face verification is required. A lecturer-PIN override with a reason
+  /// remains available for exceptions.
+  faceRequired(
+    storageValue: 'face_required',
+    label: 'Face required',
+    description:
+        'Require face verification; lecturer PIN with a reason is the exception.',
+  );
+
+  final String storageValue;
+  final String label;
+  final String description;
+
+  const IdentityMode({
+    required this.storageValue,
+    required this.label,
+    required this.description,
+  });
+
+  bool get usesFace => this != teacherAttested;
+
+  static IdentityMode fromStorage(String? value) {
+    final normalized = value?.trim().toLowerCase();
+    for (final mode in IdentityMode.values) {
+      if (mode.storageValue == normalized) return mode;
+    }
+    return IdentityMode.teacherAttested;
+  }
+}
+
+/// The route a Pass Mode tap should take for one student.
+enum IdentityCheckInPath {
+  /// Write a manual/teacher-attested attendance record. Works offline and
+  /// without camera hardware or the face model.
+  teacherAttestation,
+
+  /// Open the face verification camera flow.
+  faceVerification,
+
+  /// Face verification cannot run on this device, so only the lecturer-PIN
+  /// override (with a reason) is available.
+  lecturerPinOverride,
+}
+
 /// Local-only Pass Mode toggles persisted in SQLite.
 ///
 /// These are device policies, not school-wide cloud settings: the invigilator
-/// tablet decides whether optional 1:N quick scan is shown and whether leaving
-/// Pass Mode also requires the teacher's device biometric.
+/// tablet decides the identity mode, whether optional 1:N quick scan is shown,
+/// and whether leaving Pass Mode also requires the teacher's device biometric.
 class PassModeSettings {
+  final IdentityMode identityMode;
   final bool quickScanEnabled;
   final bool teacherDeviceCheckOnExit;
 
   const PassModeSettings({
+    this.identityMode = IdentityMode.teacherAttested,
     this.quickScanEnabled = false,
     this.teacherDeviceCheckOnExit = false,
   });
 
   factory PassModeSettings.fromMap(Map<String, Object?> map) {
     return PassModeSettings(
+      identityMode: IdentityMode.fromStorage(map['identity_mode'] as String?),
       quickScanEnabled:
           map['quick_scan_enabled'] == true || map['quick_scan_enabled'] == 1,
       teacherDeviceCheckOnExit: map['teacher_device_check_on_exit'] == true ||
@@ -86,15 +157,18 @@ class PassModeSettings {
 
   Map<String, Object?> toSqliteMap() => {
         'id': 1,
+        'identity_mode': identityMode.storageValue,
         'quick_scan_enabled': quickScanEnabled ? 1 : 0,
         'teacher_device_check_on_exit': teacherDeviceCheckOnExit ? 1 : 0,
       };
 
   PassModeSettings copyWith({
+    IdentityMode? identityMode,
     bool? quickScanEnabled,
     bool? teacherDeviceCheckOnExit,
   }) =>
       PassModeSettings(
+        identityMode: identityMode ?? this.identityMode,
         quickScanEnabled: quickScanEnabled ?? this.quickScanEnabled,
         teacherDeviceCheckOnExit:
             teacherDeviceCheckOnExit ?? this.teacherDeviceCheckOnExit,

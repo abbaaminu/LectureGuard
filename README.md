@@ -134,10 +134,12 @@ Completed session history remains available from local SQLite.
 
 `local_auth` confirms that a fingerprint (or Face ID, where supported)
 registered on the teacher's device was successfully used. It does **not**
-identify which student supplied the biometric. It is used for the optional
-**teacher device check when leaving Pass Mode** and before a teacher enrolls a
-new student, not for student check-in. Student check-in is either a 1:1 face
-match or a lecturer-PIN override with a stored reason.
+identify which student supplied the biometric. It is used only for the optional
+**teacher device check when leaving Pass Mode**, never for enrolment or student
+check-in. Student roster enrolment requires only a name and registration
+number; face enrolment is a separate optional step. A student check-in is
+recorded according to the device's identity mode as `manual`, `face_match`, or
+`teacher_pin_override` with a stored reason and actor.
 
 Student face enrollment is an explicit, consent-gated teacher action. Images
 are processed in memory and not retained; only SFace embeddings are stored,
@@ -230,26 +232,42 @@ does not provide legal advice.
 ## Student identity options
 
 Pass Mode records attendance against a student row, but the app has to be told
-*which* student is standing at the tablet. The table lists the options that are
-realistically available to a school. Teacher-attested face verification is the
-default check-in path; the lecturer PIN remains the fallback.
+*which* student is standing at the tablet. The device-local **identity mode**
+is chosen by the lecturer after PIN confirmation and shown in the Pass Mode
+header:
+
+| Identity mode | Behaviour |
+| --- | --- |
+| **Teacher attested** (default) | The student taps their name and the lecturer confirms. The record uses `identity_method = 'manual'` and includes the confirming lecturer plus a reason. No camera or face model is required. |
+| **Face preferred** | Face verification runs when the model is installed and that student has a template. A student without a usable template falls back to lecturer attestation for that check-in. |
+| **Face required** | Face verification is the normal path; the lecturer-PIN override with a reason remains available for exceptions. |
+
+Face modes are disabled in the teacher monitor when the bundled SFace model
+asset is missing, with a message explaining that teacher-attested mode works
+without a camera. Face-required also refuses to start a camera-only dead end:
+if a stored face mode is encountered without the model, the lecturer-PIN
+override is the only path. The lecturer can still mark Present, Late, Excused or
+Absent from the teacher monitor in every mode; every such change stores
+`override_by` and a reason.
+
+**Implemented today: configurable identity mode with supervisor evidence.**
+Teacher-attested check-in records `manual`; a face match records `face_match`;
+a lecturer-PIN exception records `teacher_pin_override` with the reason and
+actor. QR/NFC, student PIN, and BYOD self-check-in remain unimplemented. Face
+matching is on-device and stores only encrypted templates; model
+commercialization remains blocked pending training-data rights review.
+
+The table below compares the available and unimplemented identity options.
 
 | Option | How it would work | What it proves | Status in LectureGuard |
 | --- | --- | --- | --- |
 | Per-student QR / NFC card | The student presents their own card; the camera (QR) or NFC reader resolves the card token to a student id. | Possession of the card. | Not implemented. No scanner or NFC dependency is shipped. |
 | Student-entered PIN bound to the student id | After the roster tap, the student types a short PIN that is bound to their student id (`students.id`). | Knowledge of a secret tied to one student. | Not implemented. The PIN in the app is the lecturer/admin exit and override PIN (`PinSecurityService`), never a student credential. |
 | One device per student (BYOD) | Each student signs in on their own phone and checks themselves in; the session is scoped to their account. | Account possession. | Partially implemented. An admin-linked student account can sign in to a read-only **My Attendance** history; self check-in is not implemented. Pass Mode remains a shared invigilator tablet. |
-| Teacher-attested face verification | The invigilator taps the student, a liveness challenge runs, and the live SFace embedding is compared 1:1 with that student's enrolled template. | Similarity to the enrolled face, supervised by the invigilator. | **Implemented for internal pilot.** A match records `identity_method = 'face_match'`; no match, no template, or an exhausted cooldown can fall back to the lecturer PIN with a stored reason. |
+| Teacher attestation | The student taps their name and the lecturer confirms the identity. | The invigilator's judgement, recorded as `identity_method = 'manual'`, `override_by`, and `override_reason`. | **Implemented and the default.** Works offline with no camera or face model. |
+| Teacher-attested face verification | The invigilator taps the student, a liveness challenge runs, and the live SFace embedding is compared 1:1 with that student's enrolled template. | Similarity to the enrolled face, supervised by the invigilator. | **Implemented for internal pilot under Face preferred / Face required.** A match records `identity_method = 'face_match'`; no match, no template, or an exhausted cooldown can fall back to lecturer-PIN override with a stored reason. |
 | Optional 1:N face quick scan | One live face is compared with every enrolled roster template; a unique winner checks the student in without a roster tap. | Similarity plus a clear margin over the runner-up. | **Implemented but off by default.** Requires a stricter threshold and margin, and rejects ambiguity. False matches are more likely than with a tapped 1:1 check. |
-| Teacher attestation / lecturer PIN | The invigilator confirms the check-in after face verification is unavailable or fails. | The invigilator's judgement, recorded as `override_by` + `override_reason`. | **Implemented as the fallback.** The lecturer PIN authorizes `teacher_pin_override`; it is not student identity proof. |
-
-**Implemented today: supervised face verification with a lecturer-PIN fallback.**
-A roster tap starts the 1:1 face flow; the optional quick scan is a 1:N
-convenience. A face match is recorded as `face_match`, while a lecturer-PIN
-fallback is recorded as `teacher_pin_override` with the reason and actor. QR/NFC,
-student PIN, and BYOD self-check-in remain unimplemented. Face matching is
-on-device and stores only encrypted templates; model commercialization remains
-blocked pending training-data rights review.
+| Lecturer-PIN exception | The lecturer records a status after face verification is unavailable or fails, using the lecturer PIN and a reason. | The invigilator's explicit exception, recorded as `override_by` + `override_reason`. | **Implemented.** Records `teacher_pin_override`; it is not proof of student identity. |
 
 ## Pass Mode device lockdown
 

@@ -8,6 +8,7 @@ import 'package:lecture_guard/models/attendance_models.dart';
 import 'package:lecture_guard/services/local_database_service.dart';
 import 'package:lecture_guard/services/face_template_cache.dart';
 import 'package:lecture_guard/services/face_template_encryption_service.dart';
+import 'package:lecture_guard/services/face_verification_config.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -153,7 +154,7 @@ void main() {
     });
 
     final db = await service.database;
-    expect(await db.getVersion(), 14);
+    expect(await db.getVersion(), 15);
     final studentColumns = await db.rawQuery('PRAGMA table_info(students);');
     final studentColumnNames =
         studentColumns.map((column) => column['name']).toList();
@@ -196,8 +197,32 @@ void main() {
     );
     expect(passModeTables, hasLength(1));
     final passModeSettings = await service.getPassModeSettings();
+    expect(passModeSettings.identityMode, IdentityMode.teacherAttested);
     expect(passModeSettings.quickScanEnabled, isFalse);
     expect(passModeSettings.teacherDeviceCheckOnExit, isFalse);
+  });
+
+  test('identity mode is persisted locally and defaults to teacher attested',
+      () async {
+    final service = LocalDatabaseService(
+      factory: databaseFactoryFfi,
+      databasePath: inMemoryDatabasePath,
+    );
+    addTearDown(service.close);
+
+    expect(
+      (await service.getPassModeSettings()).identityMode,
+      IdentityMode.teacherAttested,
+    );
+
+    await service.savePassModeSettings(
+      const PassModeSettings(identityMode: IdentityMode.faceRequired),
+    );
+
+    expect(
+      (await service.getPassModeSettings()).identityMode,
+      IdentityMode.faceRequired,
+    );
   });
 
   test('face embeddings are AES-GCM encrypted before SQLite persistence',

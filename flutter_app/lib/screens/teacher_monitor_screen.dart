@@ -6,7 +6,10 @@ import '../models/attendance_models.dart';
 import '../providers/lecture_guard_providers.dart';
 import 'change_lecturer_pin_screen.dart';
 import '../services/report_identity_labels.dart';
+import '../services/face_verification_config.dart';
 import '../services/sync_engine_service.dart';
+import '../widgets/identity_mode_selector.dart';
+import '../widgets/pin_exit_dialog.dart';
 import '../widgets/teacher_override_dialog.dart';
 import 'class_history_screen.dart';
 import 'edit_lecture_timetable_dialog.dart';
@@ -262,6 +265,32 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Could not save quick scan setting: $error')),
+        );
+      }
+    }
+  }
+
+  Future<void> _setIdentityMode(IdentityMode mode) async {
+    final verified = await showLecturerPinVerificationDialog(
+      context: context,
+      pinService: ref.read(pinSecurityProvider),
+      title: 'Change identity mode',
+      message:
+          'Enter the 4-digit lecturer PIN to switch this device to ${mode.label}.',
+      confirmLabel: 'Change mode',
+    );
+    if (!verified || !mounted) return;
+    try {
+      await ref.read(lectureSessionProvider.notifier).setIdentityMode(mode);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Identity mode set to ${mode.label}.')),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not save identity mode: $error')),
         );
       }
     }
@@ -563,6 +592,21 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
                             ),
                           ),
                         ),
+                      const Divider(height: 20),
+                      const Text(
+                        'Student identity mode',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 14,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      IdentityModeSelector(
+                        selectedMode: state.identityMode,
+                        faceModelInstalled: state.faceModelInstalled,
+                        onChanged: _setIdentityMode,
+                      ),
+                      const SizedBox(height: 6),
                       Material(
                         type: MaterialType.transparency,
                         child: SwitchListTile(
@@ -574,7 +618,11 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
                             'Let the invigilator scan a face and auto-match the roster.',
                           ),
                           value: state.quickScanEnabled,
-                          onChanged: _setQuickScan,
+                          onChanged: state.faceModelInstalled &&
+                                  state.identityMode !=
+                                      IdentityMode.teacherAttested
+                              ? _setQuickScan
+                              : null,
                         ),
                       ),
                       Material(
@@ -586,7 +634,8 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
                           title: const Text(
                               'Teacher device check on Pass Mode exit'),
                           subtitle: const Text(
-                            'Ask for the device biometric before the admin exit PIN.',
+                            'Optional lecturer gate before the admin exit PIN. '
+                            'It is never recorded as student identity.',
                           ),
                           value: state.teacherDeviceCheckOnExit,
                           onChanged: _setTeacherDeviceCheck,

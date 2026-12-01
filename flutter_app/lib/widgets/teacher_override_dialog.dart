@@ -29,10 +29,7 @@ class _TeacherOverrideDialogState extends State<TeacherOverrideDialog> {
   final _reasonController = TextEditingController();
   bool _showReasonError = false;
 
-  bool get _requiresReason =>
-      _status == AttendanceStatus.excused ||
-      _status == AttendanceStatus.absent ||
-      widget.overridingVerifiedCheckIn;
+  bool get _requiresReason => true;
 
   @override
   void dispose() {

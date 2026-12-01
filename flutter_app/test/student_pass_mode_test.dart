@@ -118,6 +118,59 @@ void main() {
     expect(find.text('Student299, Learner 299'), findsNothing);
   });
 
+  testWidgets('teacher-attested tap confirms with the lecturer, not the camera',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 1400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final student = notifier.state.roster.first;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          lectureSessionProvider.overrideWith((ref) => notifier),
+        ],
+        child: const MaterialApp(home: StudentPassModeScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('Identity: Teacher attested', skipOffstage: false),
+      findsOneWidget,
+    );
+    expect(find.byKey(const Key('pass-mode-quick-scan')), findsNothing);
+
+    await tester.tap(find.text('Álvarez000, Learner 000'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.byKey(const Key('pass-mode-attest-dialog')), findsOneWidget);
+    expect(
+      find.textContaining('No face data or camera is used.'),
+      findsOneWidget,
+    );
+    expect(find.byType(StudentFaceVerificationScreen), findsNothing);
+
+    await tester.tap(find.byKey(const Key('pass-mode-attest-confirm')));
+    await tester.pump();
+    for (var attempt = 0; attempt < 20; attempt++) {
+      if (notifier.state.recordsByStudentId[student.id] != null) break;
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      });
+      await tester.pump();
+    }
+
+    final record = notifier.state.recordsByStudentId[student.id];
+    expect(record?.identityMethod, 'manual');
+    expect(record?.biometricVerified, isFalse);
+    expect(record?.overrideBy, 'teacher-1');
+    expect(record?.overrideReason, isNotEmpty);
+
+    // Let the debounced post-attestation sync timer fire before teardown.
+    await tester.pump(const Duration(seconds: 5));
+  });
+
   testWidgets('keeps a persistent banner when the device will not lock',
       (tester) async {
     final lock = _StubLockService(PassModeLockState.failed);

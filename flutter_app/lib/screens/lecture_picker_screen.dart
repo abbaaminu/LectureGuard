@@ -170,8 +170,8 @@ class _LecturePickerScreenState extends ConsumerState<LecturePickerScreen> {
         SnackBar(
           content: Text(
             result.syncedToCloud
-                ? 'Student enrolled after a teacher device check; no face data was captured.'
-                : 'Student saved on this device after a teacher device check; cloud sync is pending: ${result.syncError}',
+                ? 'Student enrolled. Face enrolment remains optional.'
+                : 'Student saved on this device; cloud sync is pending: ${result.syncError}',
           ),
         ),
       );
@@ -323,7 +323,7 @@ class _LecturePickerScreenState extends ConsumerState<LecturePickerScreen> {
                                     ),
                                     const SizedBox(height: 4),
                                     const Text(
-                                      'A teacher device check confirms a biometric registered on this device. It does not enroll or identify the student; no face data is captured.',
+                                      'Enrolment needs only the student name and registration number. Face enrolment is a separate, optional step; no camera or device biometric is used here.',
                                     ),
                                     const SizedBox(height: 8),
                                     OutlinedButton.icon(
@@ -338,10 +338,8 @@ class _LecturePickerScreenState extends ConsumerState<LecturePickerScreen> {
                                                 strokeWidth: 2,
                                               ),
                                             )
-                                          : const Icon(Icons.fingerprint),
-                                      label: const Text(
-                                        'Teacher Device Check & Enroll',
-                                      ),
+                                          : const Icon(Icons.person_add_alt_1),
+                                      label: const Text('Enrol student'),
                                     ),
                                     const SizedBox(height: 8),
                                     OutlinedButton.icon(

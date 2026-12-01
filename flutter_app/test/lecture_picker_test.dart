@@ -155,7 +155,7 @@ void main() {
     expect(find.text('BIO-101 · Cell Biology'), findsOneWidget);
   });
 
-  testWidgets('teacher can enroll a student through device verification',
+  testWidgets('teacher can enrol a student with name and registration number',
       (tester) async {
     await openPicker(tester);
     await tester.tap(find.text('BIO-101 · Cell Biology'));
@@ -163,8 +163,8 @@ void main() {
 
     await tester.enterText(find.byType(TextField).first, 'Amina Bello');
     await tester.enterText(find.byType(TextField).last, 'REG-42');
-    await tester.ensureVisible(find.text('Teacher Device Check & Enroll'));
-    await tester.tap(find.text('Teacher Device Check & Enroll'));
+    await tester.ensureVisible(find.text('Enrol student'));
+    await tester.tap(find.text('Enrol student'));
     await _pumpUntilFound(
       tester,
       find.textContaining('Student saved on this device'),

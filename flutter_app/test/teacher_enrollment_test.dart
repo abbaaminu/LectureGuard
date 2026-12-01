@@ -46,7 +46,7 @@ void main() {
     await database.close();
   });
 
-  test('teacher device check gates enrollment without claiming face capture',
+  test('enrolment needs only name and registration, not a device biometric',
       () async {
     final result = await notifier.enrollStudentInLecture(
       lecture: lecture,
@@ -54,8 +54,7 @@ void main() {
       studentCode: ' REG-42 ',
     );
 
-    expect(biometrics.studentName, 'Amina Bello');
-    expect(biometrics.action, 'enroll');
+    expect(biometrics.callCount, 0);
     expect(result.syncedToCloud, isFalse);
     final roster = await database.getAlphabeticalRoster(lecture.id);
     expect(roster, hasLength(1));
@@ -68,29 +67,28 @@ void main() {
     );
   });
 
-  test('an unsuccessful biometric does not create a student or enrollment',
-      () async {
+  test('an unavailable device biometric no longer blocks enrolment', () async {
     biometrics.verified = false;
 
-    await expectLater(
-      notifier.enrollStudentInLecture(
-        lecture: lecture,
-        studentName: 'Amina Bello',
-        studentCode: 'REG-42',
-      ),
-      throwsStateError,
+    final result = await notifier.enrollStudentInLecture(
+      lecture: lecture,
+      studentName: 'Amina Bello',
+      studentCode: 'REG-42',
     );
 
-    expect(await database.getAlphabeticalRoster(lecture.id), isEmpty);
+    expect(result.student.displayName, 'Amina Bello');
+    expect(biometrics.callCount, 0);
+    expect(await database.getAlphabeticalRoster(lecture.id), hasLength(1));
     expect(
       await database.getPendingTeacherEnrollments('teacher-1'),
-      isEmpty,
+      hasLength(1),
     );
   });
 }
 
 class _EnrollmentBiometricService extends BiometricService {
   bool verified = true;
+  int callCount = 0;
   String? studentName;
   String? action;
 
@@ -99,6 +97,7 @@ class _EnrollmentBiometricService extends BiometricService {
     required String studentName,
     String action = 'check in',
   }) async {
+    callCount++;
     this.studentName = studentName;
     this.action = action;
     return BiometricVerificationResult(

@@ -7,6 +7,7 @@ import '../models/attendance_models.dart';
 import '../services/auth_service.dart';
 import '../services/biometric_service.dart';
 import '../services/face_matching_service.dart';
+import '../services/face_model_availability.dart';
 import '../services/face_template_cache.dart';
 import '../services/face_verification_config.dart';
 import '../services/local_database_service.dart';
@@ -62,6 +63,8 @@ class SessionState {
   final String? schoolSettingsError;
   final bool quickScanEnabled;
   final bool teacherDeviceCheckOnExit;
+  final IdentityMode identityMode;
+  final bool faceModelInstalled;
   final int faceTemplateCount;
   final int unreadableFaceTemplateCount;
   final String? faceTemplateError;
@@ -82,6 +85,8 @@ class SessionState {
     this.schoolSettingsError,
     this.quickScanEnabled = false,
     this.teacherDeviceCheckOnExit = false,
+    this.identityMode = IdentityMode.teacherAttested,
+    this.faceModelInstalled = false,
     this.faceTemplateCount = 0,
     this.unreadableFaceTemplateCount = 0,
     this.faceTemplateError,
@@ -117,6 +122,8 @@ class SessionState {
     String? schoolSettingsError,
     bool? quickScanEnabled,
     bool? teacherDeviceCheckOnExit,
+    IdentityMode? identityMode,
+    bool? faceModelInstalled,
     int? faceTemplateCount,
     int? unreadableFaceTemplateCount,
     String? faceTemplateError,
@@ -154,6 +161,8 @@ class SessionState {
         quickScanEnabled: quickScanEnabled ?? this.quickScanEnabled,
         teacherDeviceCheckOnExit:
             teacherDeviceCheckOnExit ?? this.teacherDeviceCheckOnExit,
+        identityMode: identityMode ?? this.identityMode,
+        faceModelInstalled: faceModelInstalled ?? this.faceModelInstalled,
         faceTemplateCount: faceTemplateCount ?? this.faceTemplateCount,
         unreadableFaceTemplateCount:
             unreadableFaceTemplateCount ?? this.unreadableFaceTemplateCount,
@@ -186,13 +195,13 @@ class FaceQuickScanResult {
 
 class LectureSessionNotifier extends StateNotifier<SessionState> {
   final LocalDatabaseService _db;
-  final BiometricService _biometrics;
   final SyncEngineService _syncEngine;
   final String? Function() _currentUserId;
   final _uuid = const Uuid();
   final FaceVerificationConfig _faceConfig;
   final FaceMatchingService _faceMatching;
   final FaceAttemptTracker _faceAttempts;
+  final Future<bool> Function() _faceModelInstalled;
   final FaceTemplateCache _faceTemplates = FaceTemplateCache();
   late final Future<void> initialization;
   bool _disposed = false;
@@ -201,15 +210,18 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
 
   LectureSessionNotifier(
     this._db,
-    this._biometrics,
+    BiometricService biometrics,
     this._syncEngine, {
     String? Function()? currentUserId,
     FaceVerificationConfig faceVerificationConfig =
         FaceVerificationConfig.defaults,
+    Future<bool> Function()? faceModelInstalled,
     DateTime Function() clock = DateTime.now,
   })  : _currentUserId = currentUserId ?? _signedInUserId,
         _faceConfig = faceVerificationConfig,
         _faceMatching = FaceMatchingService(faceVerificationConfig),
+        _faceModelInstalled =
+            faceModelInstalled ?? FaceModelAvailability().isInstalled,
         _faceAttempts = FaceAttemptTracker(
           config: faceVerificationConfig,
           clock: clock,
@@ -238,11 +250,20 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     final pendingCount = await _db.getPendingSyncCount();
     final settings = await _db.getSchoolSettings();
     final passModeSettings = await _db.getPassModeSettings();
+    var faceModelInstalled = false;
+    try {
+      faceModelInstalled = await _faceModelInstalled();
+    } catch (_) {
+      // A missing/unreadable model disables face modes; attendance must still
+      // work in the default teacher-attested mode.
+    }
     _setState((current) => current.copyWith(
           networkTransport: initialTransport,
           pendingSyncCount: pendingCount,
           excusedCountsAsAttended: settings.excusedCountsAsAttended,
           faceTemplateRetentionMonths: settings.faceTemplateRetentionMonths,
+          identityMode: passModeSettings.identityMode,
+          faceModelInstalled: faceModelInstalled,
           quickScanEnabled: passModeSettings.quickScanEnabled,
           teacherDeviceCheckOnExit: passModeSettings.teacherDeviceCheckOnExit,
         ));
@@ -928,16 +949,9 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
       throw ArgumentError('Student name and registration number are required.');
     }
 
-    final verification = await _biometrics.verifyTeacherDevice(
-      studentName: normalizedName,
-      action: 'enroll',
-    );
-    if (!verification.verified) {
-      throw StateError(
-        verification.errorMessage ?? 'Teacher device check was not completed.',
-      );
-    }
-
+    // Roster enrolment only needs the student's name and registration number.
+    // Face capture is a separate, optional step and the lecturer device
+    // biometric is only an optional Pass Mode exit gate, never student identity.
     final nameParts = normalizedName.split(' ');
     final student = Student(
       id: _uuid.v4(),
@@ -1142,6 +1156,8 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
           schoolSettingsError: current.schoolSettingsError,
           quickScanEnabled: current.quickScanEnabled,
           teacherDeviceCheckOnExit: current.teacherDeviceCheckOnExit,
+          identityMode: current.identityMode,
+          faceModelInstalled: current.faceModelInstalled,
         ));
     await _loadFaceTemplatesForRoster(alphabetical);
   }
@@ -1375,6 +1391,58 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     );
   }
 
+  /// True when a decrypted template for this student is available to the
+  /// current Pass Mode session.
+  bool hasFaceTemplateFor(Student student) =>
+      _faceTemplates.templateFor(student.id) != null;
+
+  /// Chooses how one student's tap should be handled under the current
+  /// device identity mode.
+  ///
+  /// Face-preferred falls back to lecturer attestation when the model or that
+  /// student's template is unavailable. Face-required only uses the PIN
+  /// override path when the model itself is missing, because no camera-based
+  /// identity check can run at all.
+  IdentityCheckInPath identityCheckInPathFor(Student student) {
+    if (state.identityMode == IdentityMode.teacherAttested) {
+      return IdentityCheckInPath.teacherAttestation;
+    }
+    if (!state.faceModelInstalled) {
+      return state.identityMode == IdentityMode.faceRequired
+          ? IdentityCheckInPath.lecturerPinOverride
+          : IdentityCheckInPath.teacherAttestation;
+    }
+    if (state.identityMode == IdentityMode.facePreferred &&
+        !hasFaceTemplateFor(student)) {
+      return IdentityCheckInPath.teacherAttestation;
+    }
+    return IdentityCheckInPath.faceVerification;
+  }
+
+  /// Records a lecturer-attested check-in with no face data or camera use.
+  Future<AttendanceStatus> teacherAttestStudent({
+    required Student student,
+    required String reason,
+  }) async {
+    final session = state.activeSession;
+    final lecture = state.activeLecture;
+    if (session == null || lecture == null || session.endedAt != null) {
+      throw StateError('There is no active attendance session.');
+    }
+    final elapsedMinutes =
+        DateTime.now().difference(session.startedAt).inMinutes;
+    final status = elapsedMinutes > lecture.lateGraceMinutes
+        ? AttendanceStatus.late
+        : AttendanceStatus.present;
+    await teacherOverrideStatus(
+      student: student,
+      status: status,
+      identityMethod: 'manual',
+      reason: reason,
+    );
+    return status;
+  }
+
   Future<void> teacherOverrideStatus({
     required Student student,
     required AttendanceStatus status,
@@ -1398,17 +1466,14 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     }
 
     final existing = state.recordsByStudentId[student.id];
-    final requiresReason = status == AttendanceStatus.excused ||
-        status == AttendanceStatus.absent ||
-        existing?.biometricVerified == true;
     final normalizedReason = reason?.trim();
-    if (requiresReason &&
-        (normalizedReason == null || normalizedReason.isEmpty)) {
+    // Every lecturer action is an identity assertion. Keep the metadata
+    // auditable even for Present/Late, including when it replaces a record.
+    if (normalizedReason == null || normalizedReason.isEmpty) {
       throw ArgumentError(
-        'A reason is required for excused, absent, or verified check-in overrides.',
-      );
+          'A reason is required for lecturer attendance changes.');
     }
-    final overrideBy = Supabase.instance.client.auth.currentUser?.id;
+    final overrideBy = _currentUserId();
     if (overrideBy == null) {
       throw StateError('Sign in before recording a teacher override.');
     }
@@ -1452,6 +1517,21 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     final updated = settings.copyWith(quickScanEnabled: enabled);
     await _db.savePassModeSettings(updated);
     _setState((current) => current.copyWith(quickScanEnabled: enabled));
+  }
+
+  /// Persists the device's identity mode. The UI asks for the lecturer PIN
+  /// before calling this; face modes are refused when the model is missing.
+  Future<void> setIdentityMode(IdentityMode mode) async {
+    if (mode.usesFace && !state.faceModelInstalled) {
+      throw StateError(
+        'Face identity modes are unavailable because the face model file is '
+        'not installed on this device.',
+      );
+    }
+    final settings = await _db.getPassModeSettings();
+    final updated = settings.copyWith(identityMode: mode);
+    await _db.savePassModeSettings(updated);
+    _setState((current) => current.copyWith(identityMode: mode));
   }
 
   Future<void> setTeacherDeviceCheckOnExit(bool enabled) async {

@@ -10,7 +10,7 @@ import 'session_ids.dart';
 
 class LocalDatabaseService {
   static const _dbName = 'lecture_guard_v1.db';
-  static const _dbVersion = 14;
+  static const _dbVersion = 15;
 
   final DatabaseFactory _databaseFactory;
   final String? _databasePath;
@@ -643,6 +643,14 @@ class LocalDatabaseService {
               definition: 'TEXT',
             );
           }
+          if (oldVersion < 15) {
+            await _addColumnIfMissing(
+              db,
+              table: 'pass_mode_settings',
+              column: 'identity_mode',
+              definition: "TEXT NOT NULL DEFAULT 'teacher_attested'",
+            );
+          }
         },
       ),
     );
@@ -714,12 +722,13 @@ class LocalDatabaseService {
     );
   }
 
-  /// Device-local Pass Mode policy. Quick scan and the teacher device gate are
-  /// intentionally not school-wide cloud settings.
+  /// Device-local Pass Mode policy. Identity mode, quick scan and the teacher
+  /// device gate are intentionally not school-wide cloud settings.
   Future<void> _createPassModeSettingsTable(DatabaseExecutor db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS pass_mode_settings (
         id INTEGER PRIMARY KEY CHECK (id = 1),
+        identity_mode TEXT NOT NULL DEFAULT 'teacher_attested',
         quick_scan_enabled INTEGER NOT NULL DEFAULT 0,
         teacher_device_check_on_exit INTEGER NOT NULL DEFAULT 0
       )
