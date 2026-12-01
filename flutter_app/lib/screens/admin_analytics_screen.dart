@@ -12,6 +12,8 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/attendance_models.dart';
 import '../providers/lecture_guard_providers.dart';
 import '../services/csv_export_service.dart';
+import '../services/report_identity_labels.dart';
+import 'admin_biometrics_screen.dart';
 
 enum _SchoolRecordKind { attendanceRecords, sessions, students }
 
@@ -638,6 +640,96 @@ class _AdminAnalyticsScreenState extends ConsumerState<AdminAnalyticsScreen> {
     }
   }
 
+  Future<List<Map<String, dynamic>>> _fetchAllAttendanceRecords() async {
+    final all = <Map<String, dynamic>>[];
+    var offset = 0;
+    while (true) {
+      final rows = await _client
+          .from('attendance_records')
+          .select(
+            'id, session_id, student_id, status, checked_in_at, '
+            'identity_method, match_score',
+          )
+          .order('device_recorded_at', ascending: false)
+          .range(offset, offset + _pageSize - 1);
+      all.addAll(rows.map((row) => Map<String, dynamic>.from(row)));
+      if (rows.length < _pageSize) return all;
+      offset += _pageSize;
+    }
+  }
+
+  Future<Map<String, Map<String, dynamic>>> _fetchAllStudentsById() async {
+    final all = <String, Map<String, dynamic>>{};
+    var offset = 0;
+    while (true) {
+      final rows = await _client
+          .from('students')
+          .select('id, student_code, first_name, last_name')
+          .order('id')
+          .range(offset, offset + _pageSize - 1);
+      for (final row in rows) {
+        final map = Map<String, dynamic>.from(row);
+        all[map['id'] as String] = map;
+      }
+      if (rows.length < _pageSize) return all;
+      offset += _pageSize;
+    }
+  }
+
+  /// Metadata-only attendance export. It includes the identity method and a
+  /// score band, never an embedding or a raw match score.
+  Future<void> _exportAttendanceCsv() async {
+    setState(() => _exporting = true);
+    try {
+      final records = await _fetchAllAttendanceRecords();
+      final students = await _fetchAllStudentsById();
+      final rows = <List<Object?>>[
+        [
+          'Record ID',
+          'Session ID',
+          'Student Code',
+          'Student Name',
+          'Status',
+          'Checked In At',
+          'Identity Method',
+          'Match Score Band',
+        ],
+        ...records.map((record) {
+          final student = students[record['student_id']];
+          return [
+            record['id'],
+            record['session_id'],
+            student?['student_code'] ?? '',
+            student == null
+                ? record['student_id']
+                : '${student['last_name']}, ${student['first_name']}',
+            record['status'],
+            record['checked_in_at'],
+            identityMethodLabel(record['identity_method'] as String?),
+            matchScoreBand(record['match_score'] as num?),
+          ];
+        }),
+      ];
+      final csv = encodeCsvRows(rows);
+      await Share.shareXFiles(
+        [
+          XFile.fromData(
+            Uint8List.fromList(utf8.encode(csv)),
+            mimeType: 'text/csv',
+            name: 'lectureguard-attendance-identity.csv',
+          ),
+        ],
+        subject: 'LectureGuard attendance identity report',
+        fileNameOverrides: ['lectureguard-attendance-identity.csv'],
+        sharePositionOrigin: _sharePositionOrigin(),
+      );
+    } catch (error) {
+      _showExportError('Attendance CSV', error);
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
   Rect? _sharePositionOrigin() {
     final renderObject = context.findRenderObject();
     if (renderObject is! RenderBox || !renderObject.hasSize) return null;
@@ -1022,18 +1114,12 @@ class _AdminAnalyticsScreenState extends ConsumerState<AdminAnalyticsScreen> {
   String _schoolRecordSubtitle(Map<String, dynamic> row) {
     switch (_schoolRecordKind) {
       case _SchoolRecordKind.attendanceRecords:
-        final identityLabel = switch (row['identity_method'] as String?) {
-          'face_match' => 'Face match',
-          'device_biometric' => 'Teacher device check',
-          'teacher_pin_override' => 'Teacher PIN override',
-          'manual' => 'Manual',
-          _ when row['biometric_verified'] == true => 'Legacy device check',
-          _ => 'Not recorded',
-        };
+        final identityLabel =
+            identityMethodLabel(row['identity_method'] as String?);
         return 'Session ${row['session_id']} · lecture ${row['lecture_id']} · '
             'checked in ${row['checked_in_at'] ?? 'not checked in'} · '
             'identity: $identityLabel'
-            '${row['match_score'] == null ? '' : ' · match score ${row['match_score']}'}'
+            '${row['match_score'] == null ? '' : ' · match band: ${matchScoreBand(row['match_score'] as num?)}'}'
             '${row['override_reason'] == null ? '' : ' · override: ${row['override_reason']}'}';
       case _SchoolRecordKind.sessions:
         return 'Teacher ${row['teacher_id']} · started ${row['started_at']} · '
@@ -1062,6 +1148,13 @@ class _AdminAnalyticsScreenState extends ConsumerState<AdminAnalyticsScreen> {
             'Supabase RLS controls access; results are loaded in pages of '
             '$_pageSize.',
             style: Theme.of(context).textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const Key('admin-export-attendance-csv'),
+            onPressed: _exporting ? null : _exportAttendanceCsv,
+            icon: const Icon(Icons.table_view_outlined),
+            label: const Text('Export attendance identity CSV'),
           ),
           const SizedBox(height: 12),
           DropdownButton<_SchoolRecordKind>(
@@ -1378,7 +1471,7 @@ class _AdminAnalyticsScreenState extends ConsumerState<AdminAnalyticsScreen> {
   Widget build(BuildContext context) {
     final state = ref.watch(lectureSessionProvider);
     return DefaultTabController(
-      length: 6,
+      length: 7,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('School Management Analytics'),
@@ -1408,6 +1501,7 @@ class _AdminAnalyticsScreenState extends ConsumerState<AdminAnalyticsScreen> {
               Tab(text: 'Courses & Lecturers'),
               Tab(text: 'Admin Management'),
               Tab(text: 'School Records'),
+              Tab(text: 'Biometrics & Privacy'),
             ],
           ),
         ),
@@ -1419,6 +1513,7 @@ class _AdminAnalyticsScreenState extends ConsumerState<AdminAnalyticsScreen> {
             _buildCoursesTab(),
             _buildAdminManagementTab(),
             _buildSchoolRecordsTab(),
+            AdminBiometricsScreen(client: widget.client),
           ],
         ),
         floatingActionButton: _exporting

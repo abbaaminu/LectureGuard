@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/attendance_models.dart';
+import 'face_template_cache.dart';
 import 'local_database_service.dart';
 
 enum NetworkTransport { offline, wifi, mobile, ethernet }
@@ -214,7 +217,12 @@ class SyncEngineService {
       final teacherId = _currentUserId;
       if (teacherId != null) {
         errors.addAll(await syncPendingTeacherEnrollments(teacherId));
+        // Consents, revocations, and templates are uploaded before any
+        // attendance record in this pass.
         errors.addAll(await syncPendingFaceIdentityData(teacherId));
+        // Pull the latest templates (or a withdrawal/purge tombstone) for
+        // rosters already cached on this device.
+        errors.addAll(await syncFacePrivacyForTeacher(teacherId));
       }
 
       final pendingSessions = await _localDb.getPendingSyncSessions();
@@ -507,91 +515,317 @@ class SyncEngineService {
     return errors;
   }
 
+  // Face identity upload/download methods are implemented below.
+  /// Uploads consent records first, then template revocations, then templates.
+  ///
+  /// Each phase is independently isolated and paged in [batchChunkSize] rows,
+  /// so one poisoned record cannot stop the later phases or attendance upload.
+  /// Attendance records are uploaded by [syncPendingRecords] after this method
+  /// returns, which preserves consent -> template -> attendance ordering.
   Future<List<String>> syncPendingFaceIdentityData(String teacherId) async {
     final errors = <String>[];
-    final operations = await _localDb.getPendingFaceIdentitySync(
-      limit: batchChunkSize,
-    );
-    for (final operation in operations) {
-      final operationId = operation['id'] as String;
-      final type = operation['operation'] as String;
-      try {
-        if (type == 'template') {
-          final template = await _localDb.getFaceTemplate(
-            operation['template_id'] as String,
-          );
-          if (template == null) {
-            throw StateError(
-                'The queued face template is no longer available.');
-          }
-          final existing = await _supabase
-              .from('student_face_templates')
-              .select('id')
-              .eq('id', template.id)
-              .maybeSingle()
-              .timeout(const Duration(seconds: 15));
-          if (existing == null) {
-            final envelope = <int>[
-              76,
-              71,
-              69,
-              49,
-              ...template.encryptionNonce,
-              ...template.encryptionMac,
-              ...template.encryptedEmbedding,
-            ];
-            await _supabase.from('student_face_templates').insert({
-              'id': template.id,
-              'student_id': template.studentId,
-              'embedding': '\\x${_hex(envelope)}',
-              'model_version': template.modelVersion,
-              'quality_score': template.qualityScore,
-              'created_by': template.createdBy ?? teacherId,
-              'created_at': template.createdAt.toUtc().toIso8601String(),
-            }).timeout(const Duration(seconds: 15));
-          }
-        } else if (type == 'consent') {
-          final consent = await _localDb.getBiometricConsent(
-            operation['consent_id'] as String,
-          );
-          if (consent == null) {
-            throw StateError(
-                'The queued consent record is no longer available.');
-          }
-          final existing = await _supabase
-              .from('student_biometric_consents')
-              .select('id')
-              .eq('id', consent.id)
-              .maybeSingle()
-              .timeout(const Duration(seconds: 15));
-          if (existing == null) {
-            await _supabase.from('student_biometric_consents').insert({
-              'id': consent.id,
-              'student_id': consent.studentId,
-              'consent_given_by': consent.consentGivenBy,
-              'consent_type': consent.consentType,
-              'consented_at': consent.consentedAt.toUtc().toIso8601String(),
-            }).timeout(const Duration(seconds: 15));
-          }
-        } else if (type == 'revoke') {
-          await _supabase.rpc(
-            'teacher_revoke_student_face_templates',
-            params: {'p_student_id': operation['student_id']},
-          ).timeout(const Duration(seconds: 15));
-        } else {
-          throw StateError('Unsupported face identity sync operation: $type');
+    final pending = await _localDb.getPendingFaceIdentitySync(limit: 1);
+    if (pending.isEmpty) return errors;
+    try {
+      await _ensureSchoolFaceTemplateKey();
+    } catch (error) {
+      return ['Face-template key sync failed: $error'];
+    }
+
+    for (final phase in const ['consent', 'revoke', 'template']) {
+      var processed = 0;
+      while (processed < 2000) {
+        if (await currentTransport() == NetworkTransport.offline ||
+            !await _hasReachability()) {
+          errors.add('Connection lost before the next $phase batch.');
+          break;
         }
-        await _localDb.acknowledgeFaceIdentitySync(operationId);
-      } catch (error) {
-        final message = 'Face identity $type sync failed: $error';
-        await _localDb.markFaceIdentitySyncError(
-          operationId: operationId,
-          error: message,
+        final operations = await _localDb.getPendingFaceIdentitySync(
+          limit: batchChunkSize,
+          operations: {phase},
         );
-        errors.add(message);
+        if (operations.isEmpty) break;
+        var acknowledged = 0;
+        for (final operation in operations) {
+          final operationId = operation['id'] as String;
+          try {
+            await _uploadFaceIdentityOperation(
+              teacherId: teacherId,
+              operation: operation,
+            );
+            await _localDb.acknowledgeFaceIdentitySync(operationId);
+            acknowledged += 1;
+          } catch (error) {
+            final message = 'Face identity $phase sync failed: $error';
+            await _localDb.markFaceIdentitySyncError(
+              operationId: operationId,
+              error: message,
+            );
+            errors.add(message);
+          }
+        }
+        processed += operations.length;
+        if (acknowledged == 0) break;
       }
     }
     return errors;
+  }
+
+  Future<void> _uploadFaceIdentityOperation({
+    required String teacherId,
+    required Map<String, Object?> operation,
+  }) async {
+    final type = operation['operation'] as String;
+    switch (type) {
+      case 'consent':
+        await _uploadConsent(operation['consent_id'] as String);
+      case 'revoke':
+        await _supabase.rpc(
+          'teacher_revoke_student_face_templates',
+          params: {'p_student_id': operation['student_id']},
+        ).timeout(const Duration(seconds: 15));
+      case 'template':
+        await _uploadFaceTemplate(
+          teacherId,
+          operation['template_id'] as String,
+        );
+      default:
+        throw StateError('Unsupported face identity sync operation: $type');
+    }
+  }
+
+  Future<void> _uploadConsent(String consentId) async {
+    final consent = await _localDb.getBiometricConsent(consentId);
+    if (consent == null) {
+      throw StateError('The queued consent record is no longer available.');
+    }
+    final existing = await _supabase
+        .from('student_biometric_consents')
+        .select('id')
+        .eq('id', consent.id)
+        .maybeSingle()
+        .timeout(const Duration(seconds: 15));
+    if (consent.withdrawnAt != null) {
+      if (existing == null) {
+        await _supabase.from('student_biometric_consents').insert({
+          'id': consent.id,
+          'student_id': consent.studentId,
+          'consent_given_by': consent.consentGivenBy,
+          'consent_type': consent.consentType,
+          'consented_at': consent.consentedAt.toUtc().toIso8601String(),
+          'withdrawn_at': consent.withdrawnAt!.toUtc().toIso8601String(),
+        }).timeout(const Duration(seconds: 15));
+      }
+      // Also record the server-side audit entry. The row is already withdrawn,
+      // so this is a no-op update when the insert above supplied withdrawn_at.
+      await _supabase.rpc(
+        'teacher_withdraw_student_biometric_consent',
+        params: {'p_student_id': consent.studentId},
+      ).timeout(const Duration(seconds: 15));
+      return;
+    }
+    if (existing == null) {
+      await _supabase.from('student_biometric_consents').insert({
+        'id': consent.id,
+        'student_id': consent.studentId,
+        'consent_given_by': consent.consentGivenBy,
+        'consent_type': consent.consentType,
+        'consented_at': consent.consentedAt.toUtc().toIso8601String(),
+      }).timeout(const Duration(seconds: 15));
+    }
+  }
+
+  Future<void> _uploadFaceTemplate(String teacherId, String templateId) async {
+    final template = await _localDb.getFaceTemplate(templateId);
+    if (template == null) {
+      throw StateError('The queued face template is no longer available.');
+    }
+    if (!await _localDb.teacherCanManageStudent(
+      teacherId,
+      template.studentId,
+    )) {
+      throw StateError(
+        'The student is not in one of this teacher\'s assigned lectures.',
+      );
+    }
+    final consents = await _localDb.getBiometricConsents(template.studentId);
+    if (!consents.any((consent) => consent.withdrawnAt == null)) {
+      throw StateError('An active biometric consent is required.');
+    }
+    final existing = await _supabase
+        .from('student_face_templates')
+        .select('id')
+        .eq('id', template.id)
+        .maybeSingle()
+        .timeout(const Duration(seconds: 15));
+    if (existing != null) return;
+
+    final envelope = <int>[
+      76,
+      71,
+      69,
+      49,
+      ...template.encryptionNonce,
+      ...template.encryptionMac,
+      ...template.encryptedEmbedding,
+    ];
+    try {
+      await _supabase.from('student_face_templates').insert({
+        'id': template.id,
+        'student_id': template.studentId,
+        // JSON encodes the backslash; PostgREST receives \x<hex>.
+        'embedding': '\\x${_hex(envelope)}',
+        'model_version': template.modelVersion,
+        'quality_score': template.qualityScore,
+        'created_by': template.createdBy ?? teacherId,
+        'created_at': template.createdAt.toUtc().toIso8601String(),
+      }).timeout(const Duration(seconds: 15));
+    } finally {
+      envelope.fillRange(0, envelope.length, 0);
+    }
+  }
+
+  /// Downloads templates for a cached roster and removes local rows whose
+  /// consent was withdrawn or purged on another device/admin session.
+  Future<List<String>> downloadFaceTemplatesForRoster({
+    required String lectureId,
+    required List<String> studentIds,
+  }) async {
+    if (studentIds.isEmpty) return const [];
+    if (await currentTransport() == NetworkTransport.offline ||
+        !await _hasReachability()) {
+      return const ['Face templates are not downloaded while offline.'];
+    }
+
+    final errors = <String>[];
+    try {
+      await _ensureSchoolFaceTemplateKey();
+    } catch (error) {
+      return ['Face-template key sync failed: $error'];
+    }
+
+    try {
+      final consentRows = await _supabase
+          .from('student_biometric_consents')
+          .select('student_id, withdrawn_at')
+          .inFilter('student_id', studentIds)
+          .timeout(const Duration(seconds: 15));
+      final activeConsentStudentIds = <String>{
+        for (final row in consentRows)
+          if (row['withdrawn_at'] == null) row['student_id'] as String,
+      };
+
+      for (final studentId in studentIds) {
+        if (activeConsentStudentIds.contains(studentId)) continue;
+        await _localDb.purgeFaceDataLocally(studentId);
+      }
+      if (activeConsentStudentIds.isEmpty) return errors;
+
+      final templateRows = await _supabase
+          .from('student_face_templates')
+          .select(
+            'id, student_id, embedding, model_version, quality_score, '
+            'created_by, created_at, revoked_at',
+          )
+          .inFilter('student_id', activeConsentStudentIds.toList())
+          .timeout(const Duration(seconds: 15));
+
+      for (final row in templateRows) {
+        if (row['revoked_at'] != null) continue;
+        final studentId = row['student_id'] as String;
+        if (await _localDb.hasPendingFaceTemplateSync(studentId)) continue;
+        try {
+          final template = _faceTemplateFromServerRow(row);
+          if (template.modelVersion != faceEmbeddingModelVersion) continue;
+          await _localDb.saveDownloadedFaceTemplate(template);
+        } catch (error) {
+          errors.add('Face template download failed for $studentId: $error');
+        }
+      }
+    } catch (error) {
+      errors
+          .add('Face template download failed for lecture $lectureId: $error');
+    }
+    return errors;
+  }
+
+  /// Called from the sync loop so a roster cached on this device also adopts
+  /// admin withdrawals/purges performed on another device.
+  Future<List<String>> syncFacePrivacyForTeacher(String teacherId) async {
+    final studentIds =
+        await _localDb.getAssignedStudentIdsForTeacher(teacherId);
+    if (studentIds.isEmpty) return const [];
+    return downloadFaceTemplatesForRoster(
+      lectureId: 'assigned-rosters',
+      studentIds: studentIds,
+    );
+  }
+
+  Future<void> _ensureSchoolFaceTemplateKey() async {
+    final localKey = await _localDb.getFaceTemplateKey();
+    final canonical = await _supabase.rpc(
+      'ensure_school_face_template_key',
+      params: {'p_key': localKey},
+    ).timeout(const Duration(seconds: 15));
+    if (canonical is! String || canonical.isEmpty) {
+      throw StateError('The school did not return a face-template key.');
+    }
+    if (canonical != localKey) {
+      await _localDb.adoptFaceTemplateKey(canonical);
+    }
+  }
+
+  FaceTemplate _faceTemplateFromServerRow(Map<String, dynamic> row) {
+    final envelope = _decodeBytea(row['embedding']);
+    if (envelope.length < 4 + 12 + 16 + 1) {
+      throw const FormatException('The downloaded face template is truncated.');
+    }
+    if (envelope[0] != 76 ||
+        envelope[1] != 71 ||
+        envelope[2] != 69 ||
+        envelope[3] != 49) {
+      throw const FormatException('The downloaded face template is invalid.');
+    }
+    return FaceTemplate(
+      id: row['id'] as String,
+      studentId: row['student_id'] as String,
+      encryptionNonce: Uint8List.fromList(envelope.sublist(4, 16)),
+      encryptionMac: Uint8List.fromList(envelope.sublist(16, 32)),
+      encryptedEmbedding: Uint8List.fromList(envelope.sublist(32)),
+      modelVersion: row['model_version'] as String,
+      qualityScore: (row['quality_score'] as num?)?.toDouble(),
+      createdBy: row['created_by'] as String?,
+      createdAt: DateTime.parse(row['created_at'] as String).toUtc(),
+    );
+  }
+
+  Uint8List _decodeBytea(Object? value) {
+    if (value is List<int>) return Uint8List.fromList(value);
+    if (value is! String || value.isEmpty) {
+      throw const FormatException('The downloaded face template has no bytes.');
+    }
+    final text = value.startsWith('\\\\x')
+        ? value.substring(3)
+        : value.startsWith('\\x')
+            ? value.substring(2)
+            : value;
+    if (RegExp(r'^[0-9a-fA-F]+$').hasMatch(text) && text.length.isEven) {
+      final output = Uint8List(text.length ~/ 2);
+      for (var index = 0; index < output.length; index++) {
+        output[index] = int.parse(
+          text.substring(index * 2, index * 2 + 2),
+          radix: 16,
+        );
+      }
+      return output;
+    }
+    try {
+      return Uint8List.fromList(base64Decode(text));
+    } on FormatException {
+      throw const FormatException(
+        'The downloaded face template is not valid bytea data.',
+      );
+    }
   }
 
   String _hex(List<int> bytes) =>

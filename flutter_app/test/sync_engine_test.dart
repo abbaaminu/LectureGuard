@@ -7,6 +7,8 @@ import 'package:http/http.dart' as http;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:lecture_guard/models/attendance_models.dart';
+import 'package:lecture_guard/services/face_template_cache.dart';
+import 'package:lecture_guard/services/face_template_encryption_service.dart';
 import 'package:lecture_guard/services/local_database_service.dart';
 import 'package:lecture_guard/services/sync_engine_service.dart';
 
@@ -21,6 +23,9 @@ void main() {
     database = LocalDatabaseService(
       factory: databaseFactoryFfi,
       databasePath: inMemoryDatabasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: _MemoryFaceTemplateKeyStorage(),
+      ),
     );
     await database.database;
   });
@@ -411,6 +416,254 @@ void main() {
     expect(payload['id'], 'record-session-identity-1');
     expect(payload['student_id'], 'student-1');
   });
+
+  const faceLecture = Lecture(
+    id: 'lecture-face',
+    courseCode: 'BIO-201',
+    title: 'Biology',
+    teacherId: 'teacher-1',
+    teacherName: 'Teacher',
+    roomNumber: 'A1',
+    periodNumber: 1,
+  );
+  const faceStudent = Student(
+    id: 'student-face',
+    studentCode: 'FACE-1',
+    firstName: 'Face',
+    lastName: 'Student',
+  );
+
+  Future<void> cacheFaceRoster() async {
+    await database.cacheLectureRoster(faceLecture, [faceStudent]);
+    await database.saveBiometricConsent(
+      StudentBiometricConsent(
+        id: 'consent-face',
+        studentId: faceStudent.id,
+        consentGivenBy: 'Guardian',
+        consentType: 'guardian',
+        consentedAt: DateTime.utc(2026, 12, 1),
+      ),
+    );
+    await database.saveFaceTemplate(
+      id: 'template-face',
+      studentId: faceStudent.id,
+      embedding: List<int>.generate(128, (index) => index),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: 'teacher-1',
+    );
+  }
+
+  test('face sync uploads consent before the encrypted template', () async {
+    final schoolKey = base64UrlEncode(List<int>.generate(32, (i) => i + 1));
+    final client = client0((request, body) async {
+      if (request.url.path.contains('/rpc/ensure_school_face_template_key')) {
+        return _jsonResponse(schoolKey);
+      }
+      if (request.method == 'GET' &&
+          request.url.path.endsWith('/student_biometric_consents')) {
+        return _jsonResponse(<Object>[]);
+      }
+      if (request.method == 'GET' &&
+          request.url.path.endsWith('/student_face_templates')) {
+        return _jsonResponse(<Object>[]);
+      }
+      return http.Response('', 201);
+    });
+    await cacheFaceRoster();
+
+    final result = await engine0(
+      client,
+      currentUserId: () => 'teacher-1',
+    ).syncPendingRecords();
+
+    expect(result.success, isTrue, reason: result.error);
+    final consentPost = client.requests.indexWhere(
+      (request) =>
+          request.method == 'POST' &&
+          request.url.path.endsWith('/student_biometric_consents'),
+    );
+    final templatePost = client.requests.indexWhere(
+      (request) =>
+          request.method == 'POST' &&
+          request.url.path.endsWith('/student_face_templates'),
+    );
+    expect(consentPost, greaterThanOrEqualTo(0));
+    expect(templatePost, greaterThan(consentPost));
+
+    final payload =
+        jsonDecode(client.requests[templatePost].body) as Map<String, dynamic>;
+    final embedding = payload['embedding'] as String;
+    expect(embedding, startsWith(r'\x'));
+    // LGE1 envelope marker, never the plaintext embedding.
+    expect(embedding, contains('4c474531'));
+    expect(await database.getPendingFaceIdentitySync(), isEmpty);
+  });
+
+  test('withdrawing consent removes the template instead of uploading it',
+      () async {
+    final schoolKey = base64UrlEncode(List<int>.generate(32, (i) => i + 1));
+    final client = client0((request, body) async {
+      if (request.url.path.contains('/rpc/ensure_school_face_template_key')) {
+        return _jsonResponse(schoolKey);
+      }
+      if (request.url.path
+          .contains('/rpc/teacher_withdraw_student_biometric_consent')) {
+        return _jsonResponse(1);
+      }
+      if (request.method == 'GET' &&
+          request.url.path.endsWith('/student_biometric_consents')) {
+        return _jsonResponse(<Object>[]);
+      }
+      return http.Response('', 201);
+    });
+    await cacheFaceRoster();
+    await database.deleteStudentFaceData(faceStudent.id);
+    expect(
+      (await database.getPendingFaceIdentitySync())
+          .map((operation) => operation['operation']),
+      containsAll(['consent', 'revoke']),
+    );
+
+    final result = await engine0(
+      client,
+      currentUserId: () => 'teacher-1',
+    ).syncPendingRecords();
+
+    expect(result.success, isTrue, reason: result.error);
+    expect(
+      client.requests.where(
+        (request) =>
+            request.method == 'POST' &&
+            request.url.path.endsWith('/student_face_templates'),
+      ),
+      isEmpty,
+    );
+    expect(
+      client.requests.map((request) => request.url.path),
+      contains(contains('/rpc/teacher_withdraw_student_biometric_consent')),
+    );
+    final revocation = client.requests.firstWhere(
+      (request) => request.url.path
+          .contains('/rpc/teacher_revoke_student_face_templates'),
+    );
+    expect(
+      jsonDecode(revocation.body),
+      containsPair('p_student_id', faceStudent.id),
+    );
+    final consentPost = client.requests.firstWhere(
+      (request) =>
+          request.method == 'POST' &&
+          request.url.path.endsWith('/student_biometric_consents'),
+    );
+    final consentBody = jsonDecode(consentPost.body) as Map<String, dynamic>;
+    expect(consentBody['withdrawn_at'], isNotNull);
+    expect(
+      await (await database.database).query('face_templates'),
+      isEmpty,
+    );
+  });
+
+  test('downloaded templates adopt the school key and are purged remotely',
+      () async {
+    final schoolKey = base64UrlEncode(List<int>.generate(32, (i) => i + 1));
+    final encryption = FaceTemplateEncryptionService(
+      keyStorage: _MemoryFaceTemplateKeyStorage()..value = schoolKey,
+    );
+    final embedding = List<int>.generate(128, (index) => index % 256);
+    final encrypted = await encryption.encrypt(embedding);
+    final envelope = <int>[
+      76,
+      71,
+      69,
+      49,
+      ...encrypted.nonce,
+      ...encrypted.mac,
+      ...encrypted.ciphertext,
+    ];
+    var consentWithdrawn = false;
+    final client = client0((request, body) async {
+      if (request.url.path.contains('/rpc/ensure_school_face_template_key')) {
+        return _jsonResponse(schoolKey);
+      }
+      if (request.method == 'GET' &&
+          request.url.path.endsWith('/student_biometric_consents')) {
+        return _jsonResponse([
+          {
+            'student_id': faceStudent.id,
+            'withdrawn_at': consentWithdrawn ? '2026-12-02T00:00:00Z' : null,
+          },
+        ]);
+      }
+      if (request.method == 'GET' &&
+          request.url.path.endsWith('/student_face_templates')) {
+        return _jsonResponse([
+          {
+            'id': 'template-cloud',
+            'student_id': faceStudent.id,
+            'embedding': base64Encode(envelope),
+            'model_version': faceEmbeddingModelVersion,
+            'quality_score': 0.9,
+            'created_by': 'teacher-1',
+            'created_at': '2026-12-01T09:00:00Z',
+            'revoked_at': null,
+          },
+        ]);
+      }
+      return http.Response('', 201);
+    });
+    await database.cacheLectureRoster(faceLecture, [faceStudent]);
+    final engine = engine0(client);
+
+    expect(
+      await engine.downloadFaceTemplatesForRoster(
+        lectureId: faceLecture.id,
+        studentIds: [faceStudent.id],
+      ),
+      isEmpty,
+    );
+    expect(
+      await database.getFaceTemplateEmbedding('template-cloud'),
+      embedding,
+    );
+
+    consentWithdrawn = true;
+    expect(
+      await engine.downloadFaceTemplatesForRoster(
+        lectureId: faceLecture.id,
+        studentIds: [faceStudent.id],
+      ),
+      isEmpty,
+    );
+    expect(
+      await (await database.database).query('face_templates'),
+      isEmpty,
+    );
+    final student = (await (await database.database).query(
+      'students',
+      where: 'id = ?',
+      whereArgs: [faceStudent.id],
+    ))
+        .single;
+    expect(student['face_enrolled_at'], isNull);
+  });
+}
+
+http.Response _jsonResponse(Object value) => http.Response(
+      jsonEncode(value),
+      200,
+      headers: {'content-type': 'application/json'},
+    );
+
+class _MemoryFaceTemplateKeyStorage implements FaceTemplateKeyStorage {
+  String? value;
+
+  @override
+  Future<String?> readKey() async => value;
+
+  @override
+  Future<void> writeKey(String value) async {
+    this.value = value;
+  }
 }
 
 class _FakeSupabaseHttpClient extends http.BaseClient {

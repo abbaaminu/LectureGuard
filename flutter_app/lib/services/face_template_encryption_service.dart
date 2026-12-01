@@ -72,6 +72,38 @@ class FaceTemplateEncryptionService {
     return Uint8List.fromList(plaintext);
   }
 
+  /// Exports the current key for the school-key bootstrap RPC.
+  ///
+  /// The key is never logged or written to a report. It is only sent to the
+  /// authenticated Supabase endpoint that stores the school-scoped key.
+  Future<String> exportKey() async {
+    final key = await _getKey(createIfMissing: true);
+    return base64UrlEncode(await key.extractBytes());
+  }
+
+  /// Adopts the canonical key returned by the school-key RPC.
+  ///
+  /// Existing templates must be decrypted with the old key and re-encrypted by
+  /// [LocalDatabaseService.adoptFaceTemplateKey] before this is called.
+  Future<void> importKey(String encodedKey) async {
+    final keyBytes = _decodeKey(encodedKey);
+    await _keyStorage.writeKey(base64UrlEncode(keyBytes));
+    keyBytes.fillRange(0, keyBytes.length, 0);
+    _keyFuture = null;
+  }
+
+  List<int> _decodeKey(String encodedKey) {
+    try {
+      final keyBytes = base64Url.decode(encodedKey);
+      if (keyBytes.length != 32) {
+        throw const FormatException('wrong key length');
+      }
+      return keyBytes;
+    } on FormatException {
+      throw StateError('The school face-template key is invalid.');
+    }
+  }
+
   Future<SecretKey> _getKey({required bool createIfMissing}) {
     return _keyFuture ??= _readOrCreateKey(createIfMissing: createIfMissing)
         .catchError((Object error) {

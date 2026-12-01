@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/attendance_models.dart';
 import '../providers/lecture_guard_providers.dart';
 import 'change_lecturer_pin_screen.dart';
+import '../services/report_identity_labels.dart';
 import '../services/sync_engine_service.dart';
 import '../widgets/teacher_override_dialog.dart';
 import 'class_history_screen.dart';
@@ -605,13 +606,11 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
                   final student = state.roster[idx];
                   final record = state.recordsByStudentId[student.id];
                   final status = record?.status ?? AttendanceStatus.absent;
-                  final identityLabel = switch (record?.identityMethod) {
-                    'face_match' => 'Face match',
-                    'device_biometric' => 'Teacher device check',
-                    'teacher_pin_override' => 'Teacher PIN override',
-                    'manual' => 'Manual',
-                    _ => 'Pending / Manual',
-                  };
+                  final identityLabel =
+                      identityMethodLabel(record?.identityMethod);
+                  final scoreBand = record?.identityMethod == 'face_match'
+                      ? compactMatchScoreBand(record?.matchScore)
+                      : null;
 
                   return Container(
                     decoration: const BoxDecoration(
@@ -623,7 +622,8 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
                     child: ListTile(
                       title: Text(student.fullName),
                       subtitle: Text(
-                        '${student.studentCode} · $identityLabel · '
+                        '${student.studentCode} · $identityLabel'
+                        '${scoreBand == null ? '' : ' ($scoreBand)'} · '
                         '${student.faceEnrolledAt == null ? 'Not enrolled' : 'Face enrolled'}',
                       ),
                       trailing: Row(

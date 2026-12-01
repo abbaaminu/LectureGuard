@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'dart:io';
@@ -84,6 +85,16 @@ void main() {
               biometric_enrollment_method TEXT
             )
           ''');
+          await db.execute('''
+            CREATE TABLE school_settings (
+              id INTEGER PRIMARY KEY CHECK (id = 1),
+              excused_counts_as_attended INTEGER NOT NULL DEFAULT 0
+            )
+          ''');
+          await db.insert('school_settings', {
+            'id': 1,
+            'excused_counts_as_attended': 0,
+          });
           await db.insert('students', {
             'id': 'student-old',
             'student_code': 'OLD-1',
@@ -142,7 +153,7 @@ void main() {
     });
 
     final db = await service.database;
-    expect(await db.getVersion(), 13);
+    expect(await db.getVersion(), 14);
     final studentColumns = await db.rawQuery('PRAGMA table_info(students);');
     final studentColumnNames =
         studentColumns.map((column) => column['name']).toList();
@@ -339,6 +350,56 @@ void main() {
     );
   });
 
+  test('re-enrollment drops an unsynced old template upload', () async {
+    final service = LocalDatabaseService(
+      factory: databaseFactoryFfi,
+      databasePath: inMemoryDatabasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: _MemoryFaceTemplateKeyStorage(),
+      ),
+    );
+    addTearDown(service.close);
+    final db = await service.database;
+    await db.insert('students', {
+      'id': 'student-reenroll-pending',
+      'student_code': 'FACE-4',
+      'first_name': 'Re',
+      'last_name': 'Pending',
+    });
+    await service.saveFaceTemplate(
+      id: 'template-old-pending',
+      studentId: 'student-reenroll-pending',
+      embedding: List<int>.filled(128, 1),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: 'teacher-face',
+    );
+    expect(
+      (await service.getPendingFaceIdentitySync())
+          .map((operation) => operation['template_id']),
+      contains('template-old-pending'),
+    );
+
+    await service.saveFaceTemplate(
+      id: 'template-new-pending',
+      studentId: 'student-reenroll-pending',
+      embedding: List<int>.filled(128, 2),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: 'teacher-face',
+    );
+
+    final operations = await service.getPendingFaceIdentitySync();
+    expect(
+      operations
+          .where((operation) => operation['operation'] == 'template')
+          .map((operation) => operation['template_id']),
+      ['template-new-pending'],
+    );
+    expect(
+      operations.map((operation) => operation['operation']),
+      containsAll(['revoke', 'template']),
+    );
+  });
+
   test('bulk face template loading decrypts current templates only', () async {
     final service = LocalDatabaseService(
       factory: databaseFactoryFfi,
@@ -411,6 +472,141 @@ void main() {
         .singleWhere((template) => template.studentId == 'student-a');
     expect(templateA.modelVersion, faceEmbeddingModelVersion);
     expect(templateA.embedding, embeddingA);
+  });
+
+  test('adopting the school key re-encrypts local templates', () async {
+    final keyStorage = _MemoryFaceTemplateKeyStorage();
+    final service = LocalDatabaseService(
+      factory: databaseFactoryFfi,
+      databasePath: inMemoryDatabasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: keyStorage,
+      ),
+    );
+    addTearDown(service.close);
+    final db = await service.database;
+    await db.insert('students', {
+      'id': 'student-key',
+      'student_code': 'KEY-1',
+      'first_name': 'Key',
+      'last_name': 'Student',
+    });
+    final embedding = List<int>.generate(128, (index) => index);
+    await service.saveFaceTemplate(
+      id: 'template-key',
+      studentId: 'student-key',
+      embedding: embedding,
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: 'teacher-1',
+    );
+    final deviceKey = await service.getFaceTemplateKey();
+    final canonicalKey = base64UrlEncode(
+      List<int>.generate(32, (index) => 255 - index),
+    );
+
+    await service.adoptFaceTemplateKey(canonicalKey);
+
+    expect(await service.getFaceTemplateKey(), canonicalKey);
+    expect(await service.getFaceTemplateKey(), isNot(deviceKey));
+    expect(await service.getFaceTemplateEmbedding('template-key'), embedding);
+    final row = (await db.query('face_templates')).single;
+    expect(row['encryption_mac'] as List<int>, hasLength(16));
+  });
+
+  test(
+      'downloaded templates are not queued for upload and local purge removes them',
+      () async {
+    final keyStorage = _MemoryFaceTemplateKeyStorage();
+    final service = LocalDatabaseService(
+      factory: databaseFactoryFfi,
+      databasePath: inMemoryDatabasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: keyStorage,
+      ),
+    );
+    addTearDown(service.close);
+    final db = await service.database;
+    await db.insert('students', {
+      'id': 'student-download',
+      'student_code': 'DOWNLOAD-1',
+      'first_name': 'Cloud',
+      'last_name': 'Student',
+      'face_enrolled_at': DateTime.utc(2026, 12, 1).toIso8601String(),
+    });
+    final embedding = List<int>.filled(128, 42);
+    final encrypted = await FaceTemplateEncryptionService(
+      keyStorage: keyStorage,
+    ).encrypt(embedding);
+
+    await service.saveDownloadedFaceTemplate(
+      FaceTemplate(
+        id: 'template-downloaded',
+        studentId: 'student-download',
+        encryptedEmbedding: encrypted.ciphertext,
+        encryptionNonce: encrypted.nonce,
+        encryptionMac: encrypted.mac,
+        modelVersion: faceEmbeddingModelVersion,
+        createdBy: 'teacher-1',
+        createdAt: DateTime.utc(2026, 12, 1),
+      ),
+    );
+
+    expect(await service.getPendingFaceIdentitySync(), isEmpty);
+    expect(
+      await service.getFaceTemplateEmbedding('template-downloaded'),
+      embedding,
+    );
+
+    expect(await service.purgeFaceDataLocally('student-download'), 1);
+    expect(await db.query('face_templates'), isEmpty);
+    expect(await service.getPendingFaceIdentitySync(), isEmpty);
+    final student = (await db.query('students')).single;
+    expect(student['face_enrolled_at'], isNull);
+  });
+
+  test('consent withdrawal removes a queued template upload', () async {
+    final service = LocalDatabaseService(
+      factory: databaseFactoryFfi,
+      databasePath: inMemoryDatabasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: _MemoryFaceTemplateKeyStorage(),
+      ),
+    );
+    addTearDown(service.close);
+    final db = await service.database;
+    await db.insert('students', {
+      'id': 'student-withdraw',
+      'student_code': 'WITHDRAW-1',
+      'first_name': 'With',
+      'last_name': 'Draw',
+    });
+    await service.saveBiometricConsent(
+      StudentBiometricConsent(
+        id: 'consent-withdraw',
+        studentId: 'student-withdraw',
+        consentGivenBy: 'Guardian',
+        consentType: 'guardian',
+        consentedAt: DateTime.utc(2026, 12, 1),
+      ),
+    );
+    await service.saveFaceTemplate(
+      id: 'template-withdraw',
+      studentId: 'student-withdraw',
+      embedding: List<int>.filled(128, 9),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: 'teacher-1',
+    );
+
+    await service.deleteStudentFaceData('student-withdraw');
+
+    final operations = await service.getPendingFaceIdentitySync();
+    expect(
+        operations.map((row) => row['operation']), isNot(contains('template')));
+    expect(operations.map((row) => row['operation']), contains('revoke'));
+    final consent =
+        (await service.getBiometricConsents('student-withdraw')).single;
+    expect(consent.withdrawnAt, isNotNull);
+    expect(await db.query('face_templates'), isEmpty);
   });
 }
 

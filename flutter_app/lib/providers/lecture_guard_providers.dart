@@ -58,6 +58,7 @@ class SessionState {
   final NetworkTransport networkTransport;
   final SyncProgress? syncProgress;
   final bool excusedCountsAsAttended;
+  final int faceTemplateRetentionMonths;
   final String? schoolSettingsError;
   final bool quickScanEnabled;
   final bool teacherDeviceCheckOnExit;
@@ -77,6 +78,7 @@ class SessionState {
     this.networkTransport = NetworkTransport.offline,
     this.syncProgress,
     this.excusedCountsAsAttended = false,
+    this.faceTemplateRetentionMonths = 12,
     this.schoolSettingsError,
     this.quickScanEnabled = false,
     this.teacherDeviceCheckOnExit = false,
@@ -111,6 +113,7 @@ class SessionState {
     NetworkTransport? networkTransport,
     SyncProgress? syncProgress,
     bool? excusedCountsAsAttended,
+    int? faceTemplateRetentionMonths,
     String? schoolSettingsError,
     bool? quickScanEnabled,
     bool? teacherDeviceCheckOnExit,
@@ -143,6 +146,8 @@ class SessionState {
             clearSyncProgress ? null : (syncProgress ?? this.syncProgress),
         excusedCountsAsAttended:
             excusedCountsAsAttended ?? this.excusedCountsAsAttended,
+        faceTemplateRetentionMonths:
+            faceTemplateRetentionMonths ?? this.faceTemplateRetentionMonths,
         schoolSettingsError: clearSchoolSettingsError
             ? null
             : (schoolSettingsError ?? this.schoolSettingsError),
@@ -237,6 +242,7 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
           networkTransport: initialTransport,
           pendingSyncCount: pendingCount,
           excusedCountsAsAttended: settings.excusedCountsAsAttended,
+          faceTemplateRetentionMonths: settings.faceTemplateRetentionMonths,
           quickScanEnabled: passModeSettings.quickScanEnabled,
           teacherDeviceCheckOnExit: passModeSettings.teacherDeviceCheckOnExit,
         ));
@@ -316,7 +322,9 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
   Future<void> refreshSchoolSettings() async {
     final row = await Supabase.instance.client
         .from('school_settings')
-        .select('excused_counts_as_attended')
+        .select(
+          'excused_counts_as_attended, face_template_retention_months',
+        )
         .eq('id', 1)
         .maybeSingle();
     if (row == null) {
@@ -327,6 +335,7 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     _schoolSettingsLoadedFromNetwork = true;
     _setState((current) => current.copyWith(
           excusedCountsAsAttended: settings.excusedCountsAsAttended,
+          faceTemplateRetentionMonths: settings.faceTemplateRetentionMonths,
           clearSchoolSettingsError: true,
         ));
   }
@@ -357,6 +366,92 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
       reportSchoolSettingsError(error);
       rethrow;
     }
+  }
+
+  Future<void> updateFaceRetentionMonths(int months) async {
+    if (months < 1 || months > 120) {
+      throw ArgumentError.value(months, 'months', 'must be between 1 and 120');
+    }
+    final userId = _currentUserId();
+    if (userId == null) {
+      throw StateError('Sign in before changing the retention setting.');
+    }
+    try {
+      final row = await Supabase.instance.client
+          .from('school_settings')
+          .update({
+            'face_template_retention_months': months,
+            'updated_by': userId,
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          })
+          .eq('id', 1)
+          .select(
+            'excused_counts_as_attended, face_template_retention_months',
+          )
+          .single();
+      final settings = SchoolSettings.fromMap(row);
+      await _db.cacheSchoolSettings(settings);
+      _setState((current) => current.copyWith(
+            excusedCountsAsAttended: settings.excusedCountsAsAttended,
+            faceTemplateRetentionMonths: settings.faceTemplateRetentionMonths,
+            clearSchoolSettingsError: true,
+          ));
+    } catch (error) {
+      reportSchoolSettingsError(error);
+      rethrow;
+    }
+  }
+
+  /// Loads the metadata-only biometric status page available to admins.
+  Future<List<Map<String, dynamic>>> loadAdminBiometricStudents({
+    String? search,
+    int limit = 50,
+    int offset = 0,
+    SupabaseClient? client,
+  }) async {
+    final rows = await (client ?? Supabase.instance.client).rpc(
+      'admin_biometric_student_page',
+      params: {
+        'p_search': search?.trim().isEmpty == true ? null : search?.trim(),
+        'p_limit': limit,
+        'p_offset': offset,
+      },
+    );
+    return (rows as List)
+        .map((row) => Map<String, dynamic>.from(row as Map))
+        .toList();
+  }
+
+  /// Withdraws consent, deletes the server template rows, and writes an audit
+  /// entry. Other devices remove their local copy on the next roster sync.
+  Future<int> withdrawAndPurgeStudentFaceData({
+    required String studentId,
+    String? reason,
+    SupabaseClient? client,
+  }) async {
+    final result = await (client ?? Supabase.instance.client).rpc(
+      'admin_withdraw_and_purge_student_face_data',
+      params: {
+        'p_student_id': studentId,
+        'p_reason': reason?.trim().isEmpty == true ? null : reason?.trim(),
+      },
+    );
+    return (result as num?)?.toInt() ?? 0;
+  }
+
+  Future<List<Map<String, dynamic>>> loadBiometricAudit({
+    int limit = 50,
+    SupabaseClient? client,
+  }) async {
+    final rows = await (client ?? Supabase.instance.client)
+        .from('student_biometric_audit')
+        .select(
+          'id, student_id, actor_id, action, template_id, model_version, '
+          'details, created_at',
+        )
+        .order('created_at', ascending: false)
+        .limit(limit);
+    return rows.map((row) => Map<String, dynamic>.from(row)).toList();
   }
 
   Future<List<TeacherProfile>> loadTeacherProfiles({
@@ -783,8 +878,8 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
       if (syncErrors.isNotEmpty) throw StateError(syncErrors.join('; '));
       final rows = await Supabase.instance.client
           .from('enrollments')
-          .select(
-              'students!inner(id, student_code, first_name, last_name, grade_level, homeroom, active)')
+          .select('students!inner(id, student_code, first_name, last_name, '
+              'grade_level, homeroom, face_enrolled_at, active)')
           .eq('lecture_id', lecture.id)
           .eq('active', true)
           .eq('students.active', true);
@@ -794,6 +889,19 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
           .map(Student.fromMap)
           .toList();
       await _db.cacheLectureRoster(lecture, students);
+      // Pull templates for this roster while online so the next Pass Mode run
+      // can verify offline, and drop any template whose consent was withdrawn.
+      try {
+        await _syncEngine.downloadFaceTemplatesForRoster(
+          lectureId: lecture.id,
+          studentIds: students.map((student) => student.id).toList(),
+        );
+      } catch (error) {
+        _setState((current) => current.copyWith(
+              faceTemplateError:
+                  'Cloud face templates could not be refreshed: $error',
+            ));
+      }
       return _db.getAlphabeticalRoster(lecture.id);
     }
     return _db.getAlphabeticalRoster(lecture.id);

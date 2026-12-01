@@ -190,10 +190,11 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 2));
     final tabBar = tester.widget<TabBar>(find.byType(TabBar));
-    expect(tabBar.tabs, hasLength(6));
+    expect(tabBar.tabs, hasLength(7));
     expect(find.text('Courses & Lecturers'), findsOneWidget);
     expect(find.text('Admin Management'), findsOneWidget);
     expect(find.text('School Records'), findsOneWidget);
+    expect(find.text('Biometrics & Privacy'), findsOneWidget);
 
     await tester.ensureVisible(find.text('Admin Management'));
     await tester.pump();
@@ -220,6 +221,34 @@ void main() {
     expect(find.text('Initial password'), findsOneWidget);
     expect(find.text('Department (optional)'), findsOneWidget);
     expect(find.text('Staff role'), findsOneWidget);
+  });
+
+  testWidgets('Biometrics tab shows privacy controls and metadata only',
+      (tester) async {
+    final client = buildClient();
+    await tester.pumpWidget(wrap(client));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+
+    await tester.ensureVisible(find.text('Biometrics & Privacy'));
+    await tester.pump();
+    await tester.tap(find.text('Biometrics & Privacy'));
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    expect(find.text('Biometric privacy'), findsOneWidget);
+    expect(find.text('Search student name or code'), findsOneWidget);
+    expect(
+      find.textContaining('Raw embeddings are never displayed'),
+      findsOneWidget,
+    );
+    expect(find.text('No students found.'), findsOneWidget);
+    final pageCall = calls.firstWhere(
+      (call) => call.url.path.endsWith('/rpc/admin_biometric_student_page'),
+    );
+    expect(pageCall.params['p_limit'], 50);
+    expect(pageCall.params['p_offset'], 0);
   });
 
   testWidgets('School Records loads attendance rows in pages', (tester) async {

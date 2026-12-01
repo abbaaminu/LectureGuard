@@ -503,19 +503,29 @@ class StudentBiometricConsent {
 class SchoolSettings {
   final bool excusedCountsAsAttended;
 
-  const SchoolSettings({this.excusedCountsAsAttended = false});
+  /// Months after a student leaves before face templates are purged.
+  final int faceTemplateRetentionMonths;
+
+  const SchoolSettings({
+    this.excusedCountsAsAttended = false,
+    this.faceTemplateRetentionMonths = 12,
+  });
 
   factory SchoolSettings.fromMap(Map<String, dynamic> map) => SchoolSettings(
         excusedCountsAsAttended: map['excused_counts_as_attended'] == true ||
             map['excused_counts_as_attended'] == 1,
+        faceTemplateRetentionMonths:
+            (map['face_template_retention_months'] as num?)?.toInt() ?? 12,
       );
 
   Map<String, Object> toSqliteMap() => {
         'id': 1,
         'excused_counts_as_attended': excusedCountsAsAttended ? 1 : 0,
+        'face_template_retention_months': faceTemplateRetentionMonths,
       };
 
   Map<String, Object> toSupabasePayload() => {
         'excused_counts_as_attended': excusedCountsAsAttended,
+        'face_template_retention_months': faceTemplateRetentionMonths,
       };
 }

@@ -329,8 +329,16 @@ class _MemoryEnrollmentDatabase extends LocalDatabaseService {
   @override
   Future<List<Map<String, Object?>>> getPendingFaceIdentitySync({
     int limit = 50,
+    Set<String>? operations,
   }) async =>
-      pendingOperations.take(limit).toList();
+      pendingOperations
+          .where(
+            (operation) =>
+                operations == null ||
+                operations.contains(operation['operation']),
+          )
+          .take(limit)
+          .toList();
 
   @override
   Future<List<Student>> getAlphabeticalRoster(String lectureId) async => [

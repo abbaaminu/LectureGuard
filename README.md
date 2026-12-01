@@ -64,11 +64,15 @@ Apply these SQL files in order using the Supabase CLI or SQL editor:
 10. `supabase/migrations/010_teacher_revoke_student_face_templates.sql` —
     allows an assigned teacher to revoke a student's active face templates
     without granting direct template updates.
+11. `supabase/migrations/011_face_privacy_and_cloud_sync.sql` — consent-aware
+    encrypted template sync, the school template-key RPC, metadata-only
+    biometric audit rows, administrator purge/retention controls, and the
+    `departed_at` retention clock.
 
 ### Creating staff logins
 
 The Admin Management screen creates teacher/admin Auth users through the
-`admin-create-user` Edge Function. Apply migrations through 008, set the
+`admin-create-user` Edge Function. Apply migrations through 011, set the
 service-role key only as a Supabase Function secret, and deploy the function:
 
 ```powershell
@@ -164,6 +168,64 @@ ignored and the student must be enrolled again.
 On iPhone and iPad, Guided Access must be enabled and started by the device
 operator, or a school MDM must apply supervised Single App Mode. Pass Mode
 cannot enable Guided Access programmatically.
+
+## Biometric data protection
+
+Face templates are sensitive personal data and are treated as a separate,
+consent-gated data set:
+
+- **Consent first.** Enrollment requires an active `student_biometric_consents`
+  row (`self` or `guardian`). Withdrawing consent immediately stops new
+  template uploads and starts removal locally and on the server. For students
+  under 18, obtain verifiable parental/guardian consent before enrollment.
+- **Encrypted templates only.** The server never receives a raw image or a
+  plaintext embedding. A template is an AES-GCM envelope
+  (`LGE1 | nonce | MAC | ciphertext`) produced on the teacher's device. The
+  cloud template table stores only that envelope plus non-sensitive metadata
+  (model version, quality score, actor and timestamps). Images are discarded
+  after in-memory processing.
+- **Scoped cloud sync.** Templates are downloaded only for students in a
+  teacher's assigned rosters and only while consent is active. Row-level
+  security enforces the roster scope; a school-scoped key, served by the
+  `ensure_school_face_template_key` definer RPC, lets the same teacher decrypt
+  the envelope on another device. The key is never written into a template row,
+  an audit row, a report or a log. Anyone with a teacher login can request the
+  school key, so the roster RLS boundary is what protects the ciphertext;
+  rotate the key and re-enroll if a teacher account is compromised.
+- **Withdrawal and purge.** A teacher can withdraw consent; an administrator can
+  withdraw consent and purge a student's server templates from the
+  **Biometrics & Privacy** tab. The purge also clears `face_enrolled_at` and
+  writes a metadata-only audit row (`consent_withdrawn`, `purged`). Other
+  devices delete their local copy on the next roster sync.
+- **Retention.** Administrators set `face_template_retention_months` (1-120,
+  default 12). `students.departed_at` is set when a roster row is deactivated,
+  and `purge_expired_face_templates()` removes templates for students who left
+  longer ago than the setting, plus any template whose consent was withdrawn.
+  Schedule it daily with `pg_cron`, for example:
+
+  ```sql
+  SELECT cron.schedule(
+    'lectureguard-purge-face-templates',
+    '0 2 * * *',
+    $$SELECT public.purge_expired_face_templates();$$
+  );
+  ```
+
+- **Audit without embeddings.** `student_biometric_audit` records only the
+  action, actor, template id, model version, counts and a reason. It never
+  stores embedding bytes or encryption material. Administrators can read the
+  audit trail; no client role can insert or alter it directly.
+- **Privacy-safe reporting.** History and CSV exports show the identity method
+  (`face_match`, `device_biometric`, `teacher_pin_override`) and a coarse match
+  band rather than a raw similarity score. No embedding, template byte or
+  encryption key is included in a report or export.
+
+These controls support the consent, security and retention duties of the
+Nigeria Data Protection Act 2023 (NDPA), but they are not a legal compliance
+certificate. A school must document its lawful basis, provide a privacy notice,
+handle data-subject requests, assess the need for a DPIA, and obtain local
+legal review before production use, especially for minors. This repository
+does not provide legal advice.
 
 ## Student identity options
 
