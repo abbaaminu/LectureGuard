@@ -132,14 +132,23 @@ Check-ins are written to local SQLite before sync. The app caches the current
 roster for offline use and syncs in batches when network reachability returns.
 Completed session history remains available from local SQLite.
 
-`local_auth` confirms that a fingerprint (or Face ID, where supported)
-registered on the teacher's device was successfully used. It does **not**
-identify which student supplied the biometric. It is used only for the optional
-**teacher device check when leaving Pass Mode**, never for enrolment or student
-check-in. Student roster enrolment requires only a name and registration
-number; face enrolment is a separate optional step. A student check-in is
-recorded according to the device's identity mode as `manual`, `face_match`, or
-`teacher_pin_override` with a stored reason and actor.
+The optional **teacher device check before leaving Pass Mode** uses `local_auth`.
+It returns only a yes/no answer from the operating system: *some* biometric
+credential already enrolled on the lecturer's device was presented
+successfully. It does **not** verify a named person, cannot tell which teacher
+or which enrolled finger/face was used, has no link to a school account, and
+cannot distinguish a student's finger from the lecturer's. The app labels the
+result "Teacher device check" (never "biometric verified"), does not record it
+as a student identity method, and still requires the admin exit PIN after the
+check passes. Treat it as a convenience gate on a shared tablet, not as
+authentication of the lecturer and not as evidence about the student.
+
+Student roster enrolment requires only a name and registration number; face
+enrolment is a separate optional step. A student check-in is recorded according
+to the device's identity mode as `manual`, `face_match`, or
+`teacher_pin_override` with a stored reason and actor. The legacy
+`device_biometric` value is only a report label for older rows and is not
+produced by the Pass Mode exit check.
 
 Student face enrollment is an explicit, consent-gated teacher action. Images
 are processed in memory and not retained; only SFace embeddings are stored,
@@ -166,6 +175,63 @@ human-reviewed fallback. The thresholds live in
 `flutter_app/lib/services/face_verification_config.dart`. Templates carry a
 model/preprocessing version; when that version changes, older templates are
 ignored and the student must be enrolled again.
+
+### Student face workflow
+
+**Entry points.** The lecturer opens the lecture picker and chooses *Manage face
+enrolment* for a lecture. The roster screen lists every enrolled student as
+"Not enrolled" or "Face enrolled · <date>"; the button enrols or re-enrols that
+student. The same enrolment screen is offered from the check-in flow when a
+tapped student has no usable template ("Enroll now"). Face enrolment never
+replaces roster enrolment: the student exists as a name plus registration
+number first, and a face template is optional.
+
+**Consent gate.** Before the camera opens, the lecturer records who is
+consenting (Student or Guardian), types the consenter's name, and ticks the
+explicit consent box. The `student_biometric_consents` row (type
+`self`/`guardian`, consenter, UTC timestamp) is written before the first frame.
+Withdrawing consent or pressing *Delete face data* revokes the active template
+locally, clears `face_enrolled_at`, queues the revocation for sync, and keeps
+the consent history.
+
+**Capture and template creation.** The front camera opens with an oval guide and
+five accepted samples are required. Each frame passes the quality gate before an
+embedding is computed: exactly one face, face width ≥ 0.24 and height ≥ 0.28 of
+the frame, head yaw/pitch/roll within ±18°, both eyes open, brightness ≥ 55,
+sharpness ≥ 18, and detectable alignment landmarks. A rejected sample shows the
+reason ("Move closer...", "Look straight...", "Low light...", "Hold still...")
+and is not added. The five embeddings must agree pairwise at cosine ≥ 0.65;
+they are averaged, L2-normalised, and stored as an AES-GCM envelope
+(`LGE1 | nonce | MAC | ciphertext`) with the model/preprocessing version
+(`opencv-sface-2021dec-128-fp32-align2`) and a quality score. Raw frames and the
+averaged embedding are zeroed in memory; only ciphertext is queued for sync.
+
+**Verification at check-in.** The identity mode is a device-local setting
+changed in the teacher monitor after the 4-digit lecturer PIN. Face modes are
+disabled when `assets/models/face_recognition_sface_2021dec.onnx` is missing or
+unreadable. In Pass Mode the student taps their name and the camera runs a
+blink/head-turn liveness challenge (15 s timeout); a head-turn challenge ends
+with a "face the camera" step so the submitted frame is frontal. The live
+embedding is compared 1:1 with the tapped student's template:
+
+- cosine ≥ `0.363` → the check-in is written as `face_match` with its score;
+- below the threshold → retry, with 3 attempts per student and then a 2-minute
+  cooldown;
+- no template or exhausted attempts → the "Enroll now" / "Lecturer PIN" dialog;
+  the PIN path records `teacher_pin_override` with a reason and actor;
+- Face preferred falls back to lecturer attestation (`manual`) when the student
+  has no usable template; Face required never silently does.
+
+The optional 1:N quick scan is off by default and compares one live face with
+every loaded roster template (threshold `0.45`, margin `0.08` over the
+runner-up); ambiguous results are rejected rather than guessed.
+
+**Match evaluation (debug only).** In debug builds the teacher monitor shows a
+flask icon that opens the *Face match evaluation* screen. It captures several
+consented faces, computes the pairwise score matrix, and lets an operator move
+the threshold to see false-accept/false-reject effects. It writes nothing to
+SQLite, the network, logs or exports, and zeroes its embeddings when it closes.
+It is not built into the release UI.
 
 On iPhone and iPad, Guided Access must be enabled and started by the device
 operator, or a school MDM must apply supervised Single App Mode. Pass Mode
@@ -327,8 +393,18 @@ flutter analyze
 flutter test
 ```
 
-The GitHub Actions workflow runs Flutter analysis and tests and executes the
-PostgreSQL 16 RLS integration tests in `supabase/tests/rls_test.sql`.
+The GitHub Actions workflow runs Flutter analysis and tests, then applies the
+migrations to a disposable PostgreSQL 16 database and executes two SQL suites:
+`supabase/tests/rls_test.sql` (the committed regression suite) and
+`qa/rls_verify_v3.sql` (independent QA suite covering migrations 001-011). Run
+the QA suite locally from the repository root:
+
+```powershell
+psql -v ON_ERROR_STOP=1 -f qa/rls_verify_v3.sql
+```
+
+It creates the `anon`/`authenticated` cluster roles when they are missing,
+applies every migration, impersonates each role and rolls everything back.
 
 ## Release builds, signing and branding
 

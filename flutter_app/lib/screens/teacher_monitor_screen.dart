@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/attendance_models.dart';
@@ -13,6 +14,7 @@ import '../widgets/pin_exit_dialog.dart';
 import '../widgets/teacher_override_dialog.dart';
 import 'class_history_screen.dart';
 import 'edit_lecture_timetable_dialog.dart';
+import 'face_match_evaluation_screen.dart';
 import 'lecture_picker_screen.dart';
 
 class TeacherMonitorScreen extends ConsumerStatefulWidget {
@@ -379,6 +381,17 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
                   : 'Sync (${state.pendingSyncCount}) · ${_transportLabel(state.networkTransport)}',
             ),
           ),
+          if (kDebugMode)
+            IconButton(
+              key: const Key('teacher-monitor-face-eval'),
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => const FaceMatchEvaluationScreen(),
+                ),
+              ),
+              icon: const Icon(Icons.biotech_outlined),
+              tooltip: 'Face match evaluation (debug)',
+            ),
           IconButton(
             onPressed: () => ref.read(authServiceProvider).signOut(),
             icon: const Icon(Icons.logout),

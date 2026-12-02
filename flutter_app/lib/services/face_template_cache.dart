@@ -92,6 +92,31 @@ class FaceTemplateLoadResult {
   );
 }
 
+/// Stated session budget for decrypted templates on a 300-student roster.
+///
+/// The raw payload is 300 templates x 128 float64 values = 300 KiB. The
+/// remaining headroom covers Dart object headers, map entries, strings and
+/// allocator fragmentation. Temporary buffers used while decrypting are freed
+/// before the next template is loaded and are outside this budget.
+///
+/// This is a host/device memory target, not an accuracy or latency budget.
+const faceTemplateCacheMemoryBudgetBytes = 1024 * 1024;
+
+/// Estimated retained bytes for [templateCount] decrypted 128-d templates.
+///
+/// [perTemplateOverheadBytes] is a conservative allowance for the
+/// [StudentFaceTemplate] object, its strings and the cache map entry.
+int estimateFaceTemplateCacheBytes(
+  int templateCount, {
+  int dimensions = 128,
+  int perTemplateOverheadBytes = 512,
+}) {
+  if (templateCount < 0 || dimensions <= 0 || perTemplateOverheadBytes < 0) {
+    throw ArgumentError('Template counts and dimensions must be positive.');
+  }
+  return templateCount * (dimensions * 8 + perTemplateOverheadBytes);
+}
+
 /// Session-scoped decrypted templates.
 ///
 /// The cache is intentionally owned by the session notifier and cleared when

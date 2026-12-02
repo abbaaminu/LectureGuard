@@ -155,3 +155,16 @@ jobs:
           psql -X -v ON_ERROR_STOP=1
           -h localhost -U postgres -d lectureguard_test
           -f supabase/tests/rls_test.sql
+
+      # rls_test.sql above stops at migration 010, so the privacy, school-key
+      # and purge objects added by 011 would otherwise never be executed in CI.
+      # qa/rls_verify_v3.sql applies every migration from scratch in its own
+      # database and asserts the row visibility of each role.
+      - name: Run independent QA RLS suite (migrations 001-011)
+        env:
+          PGPASSWORD: postgres
+        run: >-
+          createdb -h localhost -U postgres lectureguard_qa_v3 &&
+          psql -X -v ON_ERROR_STOP=1
+          -h localhost -U postgres -d lectureguard_qa_v3
+          -f qa/rls_verify_v3.sql

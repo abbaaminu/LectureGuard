@@ -20,3 +20,7 @@ flutter_app/env.json
 env.json
 *.jks
 key.properties
+
+# Supabase CLI local state (linked project ref, pooler URL, version pins).
+# Machine-specific; never commit.
+supabase/.temp/
