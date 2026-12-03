@@ -254,12 +254,17 @@ consent-gated data set:
   after in-memory processing.
 - **Scoped cloud sync.** Templates are downloaded only for students in a
   teacher's assigned rosters and only while consent is active. Row-level
-  security enforces the roster scope; a school-scoped key, served by the
+  security enforces the roster scope. A school-scoped key, served by the
   `ensure_school_face_template_key` definer RPC, lets the same teacher decrypt
-  the envelope on another device. The key is never written into a template row,
-  an audit row, a report or a log. Anyone with a teacher login can request the
-  school key, so the roster RLS boundary is what protects the ciphertext;
-  rotate the key and re-enroll if a teacher account is compromised.
+  the envelope on another device. The RPC is available only to a teacher
+  account with an active enrolment in one of its assigned lectures; an
+  unassigned teacher cannot request the key. The key is never written into a
+  template row, an audit row, a report or a log, and no client can select it
+  from `school_biometric_settings`. An administrator can call
+  `rotate_school_face_template_key` to replace it; rotation revokes active
+  envelopes, clears the affected `face_enrolled_at` timestamps and requires
+  those students to re-enrol. If a teacher account is compromised, remove its
+  roster assignments and rotate the key.
 - **Withdrawal and purge.** A teacher can withdraw consent; an administrator can
   withdraw consent and purge a student's server templates from the
   **Biometrics & Privacy** tab. The purge also clears `face_enrolled_at` and
