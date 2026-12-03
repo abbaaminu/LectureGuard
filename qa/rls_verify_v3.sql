@@ -65,6 +65,7 @@ GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated;
 \ir ../supabase/migrations/010_teacher_revoke_student_face_templates.sql
 \ir ../supabase/migrations/011_face_privacy_and_cloud_sync.sql
 \ir ../supabase/migrations/012_face_template_key_validation_and_rotation.sql
+\ir ../supabase/migrations/013_audit_admin_face_revoke.sql
 
 -- ----------------------------------------------------------------------------
 -- Assertion helpers. SECURITY INVOKER: every dynamic statement runs with the
@@ -542,8 +543,12 @@ SELECT qa.ok_bool('admin page clears face_enrolled_at after revoke',
   (SELECT face_enrolled_at IS NULL
    FROM public.admin_biometric_student_page(NULL, 50, 0)
    WHERE student_id = '10000000-0000-0000-0000-000000000001'), TRUE);
-SELECT qa.ok_int('revocation adds no audit row (observed gap)',
-  (SELECT count(*) FROM public.student_biometric_audit), 6);
+SELECT qa.ok_int('revocation writes an audit row',
+  (SELECT count(*) FROM public.student_biometric_audit), 7);
+SELECT qa.ok_int('revocation audit action is recorded',
+  (SELECT count(*) FROM public.student_biometric_audit
+   WHERE action = 'revoked'
+     AND student_id = '10000000-0000-0000-0000-000000000001'), 1);
 
 -- Administrative purge of student 2 (withdrawn + template deleted).
 SELECT qa.ok_int('admin purge deletes student 2 template',
@@ -580,10 +585,10 @@ SELECT qa.ok_int('audit rows never mention embedding bytes',
    WHERE details::text ILIKE '%embedding%'
       OR details::text ILIKE '%cipher%'
       OR details::text ILIKE '%nonce%'), 0);
-SELECT qa.ok_int('audit contains enrol, re-enrol and purge actions',
+SELECT qa.ok_int('audit contains enrol, re-enrol, revoke and purge actions',
   (SELECT count(DISTINCT action) FROM public.student_biometric_audit
    WHERE action IN ('enrolled', 're_enrolled', 'consent_withdrawn',
-                    'purged', 'retention_purged')), 5);
+                    'purged', 'retention_purged', 'revoked')), 6);
 RESET ROLE;
 
 \echo '--- post-purge state (as owner)'
