@@ -40,6 +40,9 @@ jobs:
         working-directory: flutter_app
         run: flutter test --no-pub
 
+      - name: Verify persisted PIN has no default fallback
+        run: node qa/no_default_pin_regression.test.mjs
+
       - name: Check release signing secrets
         id: signing
         env:
