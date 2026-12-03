@@ -7,22 +7,29 @@ import 'package:flutter/material.dart';
 import 'face_enrollment_service.dart';
 import 'face_liveness_service.dart';
 
+/// Minimal frame source used by the verification flow.
+///
+/// The camera implementation and test fakes both provide this seam, so the
+/// liveness/attempt/cooldown/fallback path can run without a physical camera.
+abstract interface class FaceVerificationFrameSource {
+  Stream<LivenessObservation> get observations;
+
+  Future<FaceSampleResult> captureSample();
+
+  Future<void> close();
+}
+
 /// Camera adapter for Pass Mode verification.
 ///
 /// The stream is used twice: low-cost face observations drive the liveness
 /// state machine, and only after the challenge passes does [captureSample] run
 /// the full quality gate and embedding model. Frames are zeroed after each
 /// callback and are never stored.
-abstract interface class FaceVerificationCapture {
+abstract interface class FaceVerificationCapture
+    implements FaceVerificationFrameSource {
   Widget buildPreview(BuildContext context);
 
   Future<void> open();
-
-  Stream<LivenessObservation> get observations;
-
-  Future<FaceSampleResult> captureSample();
-
-  Future<void> close();
 }
 
 typedef FaceVerificationCaptureFactory = FaceVerificationCapture Function();
