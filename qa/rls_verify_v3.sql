@@ -66,6 +66,7 @@ GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated;
 \ir ../supabase/migrations/011_face_privacy_and_cloud_sync.sql
 \ir ../supabase/migrations/012_face_template_key_validation_and_rotation.sql
 \ir ../supabase/migrations/013_audit_admin_face_revoke.sql
+\ir ../supabase/migrations/014_authenticated_only_policies_and_helpers.sql
 
 -- ----------------------------------------------------------------------------
 -- Assertion helpers. SECURITY INVOKER: every dynamic statement runs with the
@@ -248,6 +249,32 @@ SELECT qa.ok_bool('authenticated cannot read the school key table',
 SELECT qa.ok_bool('anon cannot execute the key RPC',
   has_function_privilege('anon',
     'public.ensure_school_face_template_key(text)', 'EXECUTE'), FALSE);
+SELECT qa.ok_int('every RLS policy targets authenticated only',
+  (SELECT count(*) FROM pg_policies
+   WHERE schemaname = 'public'
+     AND roles <> ARRAY['authenticated']::name[]), 0);
+SELECT qa.ok_int('all 27 application policies are still present',
+  (SELECT count(*) FROM pg_policies WHERE schemaname = 'public'), 27);
+SELECT qa.ok_bool('anon cannot execute the role helper',
+  has_function_privilege('anon', 'public.current_user_role()', 'EXECUTE'),
+  FALSE);
+SELECT qa.ok_bool('anon cannot execute the student-id helper',
+  has_function_privilege('anon', 'public.my_student_id()', 'EXECUTE'), FALSE);
+SELECT qa.ok_bool('anon cannot execute the lecture helper',
+  has_function_privilege('anon', 'public.teaches_lecture(uuid,uuid)', 'EXECUTE'),
+  FALSE);
+SELECT qa.ok_bool('anon cannot execute the enrollment helper',
+  has_function_privilege('anon', 'public.is_enrolled_in(uuid,uuid)', 'EXECUTE'),
+  FALSE);
+SELECT qa.ok_bool('anon cannot execute the biometric roster helper',
+  has_function_privilege('anon',
+    'public.teacher_can_manage_student_biometrics(uuid)', 'EXECUTE'), FALSE);
+SELECT qa.ok_bool('authenticated can execute the role helper',
+  has_function_privilege('authenticated', 'public.current_user_role()',
+    'EXECUTE'), TRUE);
+SELECT qa.ok_bool('authenticated can execute the biometric roster helper',
+  has_function_privilege('authenticated',
+    'public.teacher_can_manage_student_biometrics(uuid)', 'EXECUTE'), TRUE);
 SELECT qa.ok_bool('anon cannot execute the retention purge',
   has_function_privilege('anon',
     'public.purge_expired_face_templates()', 'EXECUTE'), FALSE);
@@ -305,7 +332,25 @@ SELECT qa.expect_error('anon cannot read the school key table',
   $sql$SELECT face_template_key FROM public.school_biometric_settings$sql$,
   '42501');
 SELECT qa.expect_error('anon cannot call the key RPC',
-  $sql$SELECT public.ensure_school_face_template_key(repeat('a', 64))$sql$,
+  $sql$SELECT public.ensure_school_face_template_key(repeat('a', 43) || '=')$sql$,
+  '42501');
+SELECT qa.expect_error('anon cannot call the role helper',
+  $sql$SELECT public.current_user_role()$sql$,
+  '42501');
+SELECT qa.expect_error('anon cannot call the student-id helper',
+  $sql$SELECT public.my_student_id()$sql$,
+  '42501');
+SELECT qa.expect_error('anon cannot call the lecture helper',
+  $sql$SELECT public.teaches_lecture('20000000-0000-0000-0000-000000000001')$sql$,
+  '42501');
+SELECT qa.expect_error('anon cannot call the enrollment helper',
+  $sql$SELECT public.is_enrolled_in(
+    '20000000-0000-0000-0000-000000000001',
+    '10000000-0000-0000-0000-000000000001')$sql$,
+  '42501');
+SELECT qa.expect_error('anon cannot call the biometric roster helper',
+  $sql$SELECT public.teacher_can_manage_student_biometrics(
+    '10000000-0000-0000-0000-000000000001')$sql$,
   '42501');
 RESET ROLE;
 
