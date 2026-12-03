@@ -8,6 +8,19 @@ import 'face_verification_config.dart';
 import 'student_roster.dart';
 import 'session_ids.dart';
 
+/// Result of applying a server-side school-key rotation.
+class FaceTemplateKeyRotationResult {
+  final int removedTemplateCount;
+  final int affectedStudentCount;
+
+  const FaceTemplateKeyRotationResult({
+    required this.removedTemplateCount,
+    required this.affectedStudentCount,
+  });
+
+  bool get needsReEnrolment => removedTemplateCount > 0;
+}
+
 class LocalDatabaseService {
   static const _dbName = 'lecture_guard_v1.db';
   static const _dbVersion = 15;
@@ -1136,6 +1149,61 @@ class LocalDatabaseService {
         plaintext.fillRange(0, plaintext.length, 0);
       }
     }
+  }
+
+  /// Applies an administrator-driven school-key rotation.
+  ///
+  /// A rotation is not the same as first adopting another device's key:
+  /// the server has already revoked every envelope encrypted with the old key.
+  /// Re-encrypting local rows would therefore preserve templates that are
+  /// invalid server-side and unusable after re-enrolment. Instead, remove the
+  /// stale local rows, drop their queued uploads, clear the affected roster
+  /// timestamps and adopt the new key. The caller surfaces a re-enrolment
+  /// notice; sync itself continues rather than aborting.
+  Future<FaceTemplateKeyRotationResult> handleSchoolFaceTemplateKeyRotation(
+      String canonicalKey) async {
+    final currentKey = await _faceTemplateEncryption.exportKey();
+    if (currentKey == canonicalKey) {
+      return const FaceTemplateKeyRotationResult(
+        removedTemplateCount: 0,
+        affectedStudentCount: 0,
+      );
+    }
+
+    // Throws before touching the database if the new key is malformed.
+    await _faceTemplateEncryption.importKey(canonicalKey);
+
+    final db = await database;
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'face_templates',
+        columns: ['student_id'],
+      );
+      final studentIds = <String>{
+        for (final row in rows) row['student_id'] as String,
+      };
+      await txn.delete('face_templates');
+      // The old encrypted bytes cannot be uploaded under the new key. The
+      // server rotation already revoked them, so remove the queued copies.
+      await txn.delete(
+        'pending_face_identity_sync',
+        where: "operation = 'template'",
+      );
+      if (studentIds.isNotEmpty) {
+        final placeholders =
+            List<String>.filled(studentIds.length, '?').join(', ');
+        await txn.update(
+          'students',
+          {'face_enrolled_at': null},
+          where: 'id IN ($placeholders)',
+          whereArgs: studentIds.toList(),
+        );
+      }
+      return FaceTemplateKeyRotationResult(
+        removedTemplateCount: rows.length,
+        affectedStudentCount: studentIds.length,
+      );
+    });
   }
 
   /// Persists a template downloaded from the school cloud.

@@ -459,6 +459,10 @@ void main() {
       if (request.url.path.contains('/rpc/ensure_school_face_template_key')) {
         return _jsonResponse(schoolKey);
       }
+      if (request.url.path
+          .contains('/rpc/school_face_template_key_rotated_at')) {
+        return _jsonResponse(null);
+      }
       if (request.method == 'GET' &&
           request.url.path.endsWith('/student_biometric_consents')) {
         return _jsonResponse(<Object>[]);
@@ -499,12 +503,61 @@ void main() {
     expect(await database.getPendingFaceIdentitySync(), isEmpty);
   });
 
+  test('a rotated school key purges local templates and prompts re-enrolment',
+      () async {
+    final schoolKey = base64UrlEncode(List<int>.generate(32, (i) => i + 51));
+    final client = client0((request, body) async {
+      if (request.url.path.contains('/rpc/ensure_school_face_template_key')) {
+        return _jsonResponse(schoolKey);
+      }
+      if (request.url.path
+          .contains('/rpc/school_face_template_key_rotated_at')) {
+        return _jsonResponse('2026-12-02T10:00:00Z');
+      }
+      if (request.method == 'GET' &&
+          request.url.path.endsWith('/student_biometric_consents')) {
+        return _jsonResponse([
+          {'student_id': faceStudent.id, 'withdrawn_at': null},
+        ]);
+      }
+      if (request.method == 'GET' &&
+          request.url.path.endsWith('/student_face_templates')) {
+        return _jsonResponse(<Object>[]);
+      }
+      return http.Response('', 201);
+    });
+    await cacheFaceRoster();
+    expect(
+      await database.getFaceTemplateEmbedding('template-face'),
+      isNotNull,
+    );
+
+    final result = await engine0(
+      client,
+      currentUserId: () => 'teacher-1',
+    ).syncPendingRecords();
+
+    expect(result.success, isTrue, reason: result.error);
+    expect(result.notice, contains('must re-enrol'));
+    expect(await database.getFaceTemplateKey(), schoolKey);
+    expect(await database.getFaceTemplate('template-face'), isNull);
+    expect(
+      (await database.getPendingFaceIdentitySync())
+          .map((operation) => operation['operation']),
+      isNot(contains('template')),
+    );
+  });
+
   test('withdrawing consent removes the template instead of uploading it',
       () async {
     final schoolKey = base64UrlEncode(List<int>.generate(32, (i) => i + 1));
     final client = client0((request, body) async {
       if (request.url.path.contains('/rpc/ensure_school_face_template_key')) {
         return _jsonResponse(schoolKey);
+      }
+      if (request.url.path
+          .contains('/rpc/school_face_template_key_rotated_at')) {
+        return _jsonResponse(null);
       }
       if (request.url.path
           .contains('/rpc/teacher_withdraw_student_biometric_consent')) {
@@ -648,7 +701,7 @@ void main() {
   });
 }
 
-http.Response _jsonResponse(Object value) => http.Response(
+http.Response _jsonResponse(Object? value) => http.Response(
       jsonEncode(value),
       200,
       headers: {'content-type': 'application/json'},

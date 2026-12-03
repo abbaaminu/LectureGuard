@@ -538,6 +538,60 @@ void main() {
     expect(row['encryption_mac'] as List<int>, hasLength(16));
   });
 
+  test('a rotated school key requires re-enrolment instead of re-encryption',
+      () async {
+    final keyStorage = _MemoryFaceTemplateKeyStorage();
+    final service = LocalDatabaseService(
+      factory: databaseFactoryFfi,
+      databasePath: inMemoryDatabasePath,
+      faceTemplateEncryption: FaceTemplateEncryptionService(
+        keyStorage: keyStorage,
+      ),
+    );
+    addTearDown(service.close);
+    final db = await service.database;
+    await db.insert('students', {
+      'id': 'student-rotate',
+      'student_code': 'ROTATE-1',
+      'first_name': 'Rotate',
+      'last_name': 'Student',
+      'face_enrolled_at': DateTime.utc(2026, 12, 1).toIso8601String(),
+    });
+    await service.saveFaceTemplate(
+      id: 'template-rotate',
+      studentId: 'student-rotate',
+      embedding: List<int>.generate(128, (index) => index),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: 'teacher-1',
+    );
+    final oldKey = await service.getFaceTemplateKey();
+    final rotatedKey = base64UrlEncode(
+      List<int>.generate(32, (index) => 200 - index),
+    );
+    expect(
+      (await service.getPendingFaceIdentitySync())
+          .map((operation) => operation['operation']),
+      contains('template'),
+    );
+
+    final result =
+        await service.handleSchoolFaceTemplateKeyRotation(rotatedKey);
+
+    expect(result.removedTemplateCount, 1);
+    expect(result.affectedStudentCount, 1);
+    expect(result.needsReEnrolment, isTrue);
+    expect(await service.getFaceTemplateKey(), rotatedKey);
+    expect(await service.getFaceTemplateKey(), isNot(oldKey));
+    expect(await db.query('face_templates'), isEmpty);
+    expect(
+      (await service.getPendingFaceIdentitySync())
+          .map((operation) => operation['operation']),
+      isNot(contains('template')),
+    );
+    final student = (await db.query('students')).single;
+    expect(student['face_enrolled_at'], isNull);
+  });
+
   test(
       'downloaded templates are not queued for upload and local purge removes them',
       () async {

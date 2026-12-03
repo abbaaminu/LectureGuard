@@ -368,7 +368,10 @@ class _TeacherMonitorScreenState extends ConsumerState<TeacherMonitorScreen> {
                       SnackBar(
                         content: Text(
                           res.success
-                              ? 'Synced ${res.uploadedCount} records across ${res.batchesCompleted} batch(es) via ${_transportLabel(res.transport)}'
+                              ? [
+                                  'Synced ${res.uploadedCount} records across ${res.batchesCompleted} batch(es) via ${_transportLabel(res.transport)}',
+                                  if (res.notice != null) res.notice!,
+                                ].join(' ')
                               : (res.error ?? 'Queued safely in SQLite WAL'),
                         ),
                       ),

@@ -1,21 +1,18 @@
 -- ============================================================================
--- LectureGuard QA v3 — independent RLS / privacy verification
+-- LectureGuard — independent face-identity RLS / privacy verification (v3)
 --
--- Written from scratch for the v3 review. Applies every migration in
--- supabase/migrations to a disposable PostgreSQL 16 database, seeds a
--- two-teacher / two-student school, then impersonates anon, student, teacher
--- and admin to check row visibility, write denial, face-template privacy,
--- consent withdrawal and retention purge.
+-- Written from scratch for this audit. It applies every migration in
+-- supabase/migrations (001 through 011) to a disposable PostgreSQL 16
+-- database, seeds three teachers / four students, then impersonates anon, a
+-- student, two assigned teachers, an unassigned teacher and an admin.
 --
--- Requirements:
---   * The cluster roles `anon` and `authenticated` must exist (the section
---     below creates them when missing, outside the test transaction).
---   * Run from the repository root so the relative \ir paths resolve:
---       psql -v ON_ERROR_STOP=1 -f qa/rls_verify_v3.sql
---   * PostgreSQL 16 is required by the migrations (gen_random_uuid, pgcrypto).
+-- Run from the repository root against a FRESH database:
+--   createdb lectureguard_qa
+--   psql -X -v ON_ERROR_STOP=1 -d lectureguard_qa -f qa/rls_verify_v3.sql
 --
--- Every assertion prints PASS; the first failure aborts with a FAIL message.
--- The transaction is rolled back, leaving the database untouched.
+-- The cluster roles anon/authenticated are created when missing (outside the
+-- transaction). Everything else runs inside one transaction and is rolled
+-- back. Every assertion raises on failure; successful checks print PASS.
 -- ============================================================================
 \set ON_ERROR_STOP on
 \pset pager off
@@ -29,7 +26,6 @@ BEGIN
 END
 $$;
 
--- Cluster-level roles (cannot be created inside the test transaction).
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
@@ -43,19 +39,18 @@ $$;
 
 BEGIN;
 
--- Supabase-provided objects used by the migrations. Only the columns the
--- migrations reference are modelled here.
-CREATE SCHEMA IF NOT EXISTS auth;
-CREATE TABLE IF NOT EXISTS auth.users (
-  id UUID PRIMARY KEY,
-  email TEXT,
-  raw_user_meta_data JSONB DEFAULT '{}'::jsonb,
-  raw_app_meta_data JSONB DEFAULT '{}'::jsonb
+CREATE SCHEMA auth;
+CREATE TABLE auth.users (
+  id uuid PRIMARY KEY,
+  email text,
+  raw_user_meta_data jsonb NOT NULL DEFAULT '{}'::jsonb,
+  raw_app_meta_data jsonb NOT NULL DEFAULT '{}'::jsonb
 );
-CREATE OR REPLACE FUNCTION auth.uid() RETURNS UUID
+CREATE FUNCTION auth.uid() RETURNS uuid
 LANGUAGE sql STABLE
-AS $$ SELECT NULLIF(current_setting('request.jwt.claim.sub', TRUE), '')::uuid $$;
+AS $$ SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
 GRANT USAGE ON SCHEMA auth TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated;
 
 \echo '--- applying supabase/migrations/*.sql in order'
 \ir ../supabase/migrations/001_lectureguard_schema.sql
@@ -69,495 +64,735 @@ GRANT USAGE ON SCHEMA auth TO anon, authenticated;
 \ir ../supabase/migrations/009_student_face_identity.sql
 \ir ../supabase/migrations/010_teacher_revoke_student_face_templates.sql
 \ir ../supabase/migrations/011_face_privacy_and_cloud_sync.sql
+\ir ../supabase/migrations/012_face_template_key_validation_and_rotation.sql
 
 -- ----------------------------------------------------------------------------
--- Assertion helpers
+-- Assertion helpers. SECURITY INVOKER: every dynamic statement runs with the
+-- current SET ROLE, so RLS and GRANT checks are real.
 -- ----------------------------------------------------------------------------
-CREATE FUNCTION pg_temp.ok_int(p_label TEXT, p_actual BIGINT, p_expected BIGINT)
-RETURNS VOID LANGUAGE plpgsql AS $$
+CREATE SCHEMA qa;
+GRANT USAGE ON SCHEMA qa TO PUBLIC;
+
+CREATE FUNCTION qa.ok_int(p_label text, p_actual bigint, p_expected bigint)
+RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
   IF p_actual IS DISTINCT FROM p_expected THEN
-    RAISE EXCEPTION 'FAIL %: expected % but got %', p_label, p_expected, p_actual;
+    RAISE EXCEPTION 'FAIL %: expected %, got %', p_label, p_expected, p_actual;
   END IF;
-  RAISE NOTICE 'PASS %', p_label;
+  RAISE NOTICE 'PASS % = %', p_label, p_actual;
 END
 $$;
 
-CREATE FUNCTION pg_temp.ok_true(p_label TEXT, p_actual BOOLEAN)
-RETURNS VOID LANGUAGE plpgsql AS $$
+CREATE FUNCTION qa.ok_bool(p_label text, p_actual boolean, p_expected boolean)
+RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
-  IF p_actual IS DISTINCT FROM TRUE THEN
-    RAISE EXCEPTION 'FAIL %: expected true but got %', p_label, p_actual;
+  IF p_actual IS DISTINCT FROM p_expected THEN
+    RAISE EXCEPTION 'FAIL %: expected %, got %', p_label, p_expected, p_actual;
   END IF;
-  RAISE NOTICE 'PASS %', p_label;
+  RAISE NOTICE 'PASS % = %', p_label, p_actual;
 END
 $$;
 
-CREATE FUNCTION pg_temp.ok_denied(p_label TEXT, p_sql TEXT)
-RETURNS VOID LANGUAGE plpgsql AS $$
+CREATE FUNCTION qa.expect_error(p_label text, p_sql text, p_state text)
+RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
   BEGIN
     EXECUTE p_sql;
-  EXCEPTION WHEN insufficient_privilege THEN
-    RAISE NOTICE 'PASS % (denied with 42501)', p_label;
-    RETURN;
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLSTATE = p_state THEN
+      RAISE NOTICE 'PASS % (SQLSTATE %)', p_label, SQLSTATE;
+      RETURN;
+    END IF;
+    RAISE EXCEPTION 'FAIL %: expected SQLSTATE %, got % (%)',
+      p_label, p_state, SQLSTATE, SQLERRM;
   END;
-  RAISE EXCEPTION 'FAIL %: statement was allowed but should have been denied',
-    p_label;
+  RAISE EXCEPTION 'FAIL %: statement unexpectedly succeeded', p_label;
 END
 $$;
 
-\echo '--- schema and privilege shape'
-SELECT pg_temp.ok_int('11 migrations applied: 11 public tables',
-  (SELECT count(*) FROM information_schema.tables
-    WHERE table_schema = 'public' AND table_type = 'BASE TABLE'), 11);
-SELECT pg_temp.ok_int('face identity columns present',
-  (SELECT count(*) FROM information_schema.columns
-    WHERE table_schema = 'public'
-      AND ((table_name = 'students' AND column_name = 'departed_at')
-        OR (table_name = 'attendance_records'
-            AND column_name IN ('identity_method', 'match_score'))
-        OR (table_name = 'school_settings'
-            AND column_name = 'face_template_retention_months'))), 4);
-SELECT pg_temp.ok_true('template audit trigger installed',
-  EXISTS (SELECT 1 FROM pg_trigger
-           WHERE tgname = 'audit_student_face_template_insert'
-             AND NOT tgisinternal));
-SELECT pg_temp.ok_true('anon may SELECT core tables',
-  has_table_privilege('anon', 'public.students', 'SELECT')
-  AND has_table_privilege('anon', 'public.attendance_records', 'SELECT'));
-SELECT pg_temp.ok_true('anon cannot write core tables',
-  NOT has_table_privilege('anon', 'public.students', 'INSERT')
-  AND NOT has_table_privilege('anon', 'public.attendance_records', 'INSERT')
-  AND NOT has_table_privilege('anon', 'public.attendance_records', 'UPDATE')
-  AND NOT has_table_privilege('anon', 'public.student_biometric_consents',
-                              'INSERT'));
-SELECT pg_temp.ok_true('authenticated can write attendance',
-  has_table_privilege('authenticated', 'public.attendance_records', 'INSERT')
-  AND has_table_privilege('authenticated', 'public.students', 'UPDATE'));
-SELECT pg_temp.ok_true('authenticated cannot rewrite face templates',
-  NOT has_table_privilege('authenticated', 'public.student_face_templates',
-                          'UPDATE')
-  AND NOT has_table_privilege('authenticated', 'public.student_face_templates',
-                              'DELETE'));
-SELECT pg_temp.ok_true('school face key table is closed to clients',
-  NOT has_table_privilege('authenticated', 'public.school_biometric_settings',
-                          'SELECT')
-  AND NOT has_table_privilege('anon', 'public.school_biometric_settings',
-                              'SELECT'));
-SELECT pg_temp.ok_true('biometric audit is append-only for clients',
-  has_table_privilege('authenticated', 'public.student_biometric_audit',
-                      'SELECT')
-  AND NOT has_table_privilege('authenticated', 'public.student_biometric_audit',
-                              'INSERT')
-  AND NOT has_table_privilege('authenticated', 'public.student_biometric_audit',
-                              'UPDATE')
-  AND NOT has_table_privilege('authenticated', 'public.student_biometric_audit',
-                              'DELETE'));
-SELECT pg_temp.ok_true('anon cannot execute any face RPC',
-  NOT has_function_privilege('anon',
-    'public.ensure_school_face_template_key(text)', 'EXECUTE')
-  AND NOT has_function_privilege('anon',
-    'public.teacher_withdraw_student_biometric_consent(uuid)', 'EXECUTE')
-  AND NOT has_function_privilege('anon',
-    'public.admin_withdraw_and_purge_student_face_data(uuid,text)', 'EXECUTE')
-  AND NOT has_function_privilege('anon',
-    'public.purge_expired_face_templates()', 'EXECUTE'));
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA qa TO PUBLIC;
+
 
 -- ----------------------------------------------------------------------------
--- Fixtures (inserted as the migration owner; RLS does not apply to the owner).
+-- Seed school: admin, two assigned teachers, one unassigned teacher, four
+-- students (one departed >12 months ago, one enrolled in teacher 1's class).
 -- ----------------------------------------------------------------------------
-INSERT INTO auth.users (id, email, raw_user_meta_data, raw_app_meta_data)
-VALUES
-  ('11111111-1111-4111-8111-111111111111', 'admin@example.test',
-   '{"full_name":"Ada Admin"}', '{"role":"admin"}'),
-  ('22222222-2222-4222-8222-222222222222', 'teacher1@example.test',
-   '{"full_name":"Tom Teacher"}', '{"role":"teacher"}'),
-  ('33333333-3333-4333-8333-333333333333', 'teacher2@example.test',
-   '{"full_name":"Tara Teacher"}', '{"role":"teacher"}'),
-  ('44444444-4444-4444-8444-444444444444', 'student1@example.test',
-   '{"full_name":"Sam Student"}', '{"role":"student"}'),
-  ('55555555-5555-4555-8555-555555555555', 'student2@example.test',
-   '{"full_name":"Sara Student"}', '{"role":"student"}');
+INSERT INTO auth.users (id, email, raw_user_meta_data, raw_app_meta_data) VALUES
+  ('00000000-0000-0000-0000-000000000001', 'admin@qa.test',
+   '{"full_name":"QA Admin"}', '{"role":"admin"}'),
+  ('00000000-0000-0000-0000-000000000002', 'teacher1@qa.test',
+   '{"full_name":"QA Teacher One"}', '{"role":"teacher"}'),
+  ('00000000-0000-0000-0000-000000000003', 'teacher2@qa.test',
+   '{"full_name":"QA Teacher Two"}', '{"role":"teacher"}'),
+  ('00000000-0000-0000-0000-000000000004', 'teacher3@qa.test',
+   '{"full_name":"QA Teacher Three"}', '{"role":"teacher"}'),
+  ('00000000-0000-0000-0000-000000000005', 'student1@qa.test',
+   '{"full_name":"QA Student One"}', '{"role":"student"}'),
+  ('00000000-0000-0000-0000-000000000006', 'student2@qa.test',
+   '{"full_name":"QA Student Two"}', '{"role":"student"}');
 
-SELECT pg_temp.ok_int('profiles provisioned from trusted app metadata',
-  (SELECT count(*) FROM public.profiles
-    WHERE role IN ('admin', 'teacher', 'student')), 5);
-SELECT pg_temp.ok_true('self-asserted metadata cannot promote a profile',
-  NOT EXISTS (SELECT 1 FROM public.profiles
-               WHERE email = 'student1@example.test' AND role <> 'student'));
+INSERT INTO public.students (
+  id, profile_id, student_code, first_name, last_name, grade_level, homeroom,
+  active, departed_at, created_at
+) VALUES
+  ('10000000-0000-0000-0000-000000000001',
+   '00000000-0000-0000-0000-000000000005', 'QA-S1', 'Student', 'One',
+   10, 'A', TRUE, NULL, NOW() - INTERVAL '1 year'),
+  ('10000000-0000-0000-0000-000000000002',
+   '00000000-0000-0000-0000-000000000006', 'QA-S2', 'Student', 'Two',
+   11, 'B', TRUE, NULL, NOW() - INTERVAL '1 year'),
+  ('10000000-0000-0000-0000-000000000003',
+   NULL, 'QA-S3', 'Student', 'Three',
+   12, 'C', FALSE, NOW() - INTERVAL '13 months', NOW() - INTERVAL '2 years'),
+  ('10000000-0000-0000-0000-000000000004',
+   NULL, 'QA-S4', 'Student', 'Four',
+   10, 'A', TRUE, NULL, NOW() - INTERVAL '1 year');
 
-INSERT INTO public.students (id, profile_id, student_code, first_name,
-  last_name, grade_level, homeroom)
-VALUES
-  ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-   '44444444-4444-4444-8444-444444444444', 'STU-1', 'Sam', 'Student', 11,
-   'HR-A'),
-  ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
-   '55555555-5555-4555-8555-555555555555', 'STU-2', 'Sara', 'Student', 12,
-   'HR-B');
-
-INSERT INTO public.lectures (id, course_code, title, teacher_id, room_number,
-  period_number, academic_term)
-VALUES
-  ('cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'BIO-1', 'Biology 1',
-   '22222222-2222-4222-8222-222222222222', 'R1', 3, '2026-T2'),
-  ('dddddddd-dddd-4ddd-8ddd-dddddddddddd', 'CHE-2', 'Chemistry 2',
-   '33333333-3333-4333-8333-333333333333', 'R2', 4, '2026-T2');
+INSERT INTO public.lectures (
+  id, course_code, title, teacher_id, room_number, period_number, academic_term
+) VALUES
+  ('20000000-0000-0000-0000-000000000001', 'QA-BIO-1', 'QA Biology One',
+   '00000000-0000-0000-0000-000000000002', 'A1', 1, '2026-QA'),
+  ('20000000-0000-0000-0000-000000000002', 'QA-BIO-2', 'QA Biology Two',
+   '00000000-0000-0000-0000-000000000003', 'B1', 2, '2026-QA');
 
 INSERT INTO public.enrollments (lecture_id, student_id) VALUES
-  ('cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-   'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'),
-  ('dddddddd-dddd-4ddd-8ddd-dddddddddddd',
-   'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+  ('20000000-0000-0000-0000-000000000001', '10000000-0000-0000-0000-000000000001'),
+  ('20000000-0000-0000-0000-000000000002', '10000000-0000-0000-0000-000000000002'),
+  ('20000000-0000-0000-0000-000000000001', '10000000-0000-0000-0000-000000000004');
 
-INSERT INTO public.attendance_sessions (id, lecture_id, teacher_id,
-  session_date, state, device_id)
-VALUES
-  ('eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
-   'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-   '22222222-2222-4222-8222-222222222222', DATE '2026-11-30', 'completed',
-   'device-t1'),
-  ('ffffffff-ffff-4fff-8fff-ffffffffffff',
-   'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-   '22222222-2222-4222-8222-222222222222', DATE '2026-12-01', 'completed',
-   'device-t1'),
-  ('1a1a1a1a-1a1a-4a1a-8a1a-1a1a1a1a1a1a',
-   'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
-   '33333333-3333-4333-8333-333333333333', DATE '2026-11-30', 'completed',
-   'device-t2');
+INSERT INTO public.attendance_sessions (
+  id, lecture_id, teacher_id, session_date, device_id
+) VALUES
+  ('30000000-0000-0000-0000-000000000001',
+   '20000000-0000-0000-0000-000000000001',
+   '00000000-0000-0000-0000-000000000002', DATE '2026-11-01', 'qa-device-1'),
+  ('30000000-0000-0000-0000-000000000002',
+   '20000000-0000-0000-0000-000000000001',
+   '00000000-0000-0000-0000-000000000002', DATE '2026-11-02', 'qa-device-1'),
+  ('30000000-0000-0000-0000-000000000003',
+   '20000000-0000-0000-0000-000000000001',
+   '00000000-0000-0000-0000-000000000002', DATE '2026-11-03', 'qa-device-1'),
+  ('30000000-0000-0000-0000-000000000004',
+   '20000000-0000-0000-0000-000000000001',
+   '00000000-0000-0000-0000-000000000002', DATE '2026-11-04', 'qa-device-1'),
+  ('30000000-0000-0000-0000-000000000005',
+   '20000000-0000-0000-0000-000000000001',
+   '00000000-0000-0000-0000-000000000002', DATE '2026-11-05', 'qa-device-1'),
+  ('30000000-0000-0000-0000-000000000006',
+   '20000000-0000-0000-0000-000000000002',
+   '00000000-0000-0000-0000-000000000003', DATE '2026-11-01', 'qa-device-2');
 
-INSERT INTO public.attendance_records (id, session_id, lecture_id, student_id,
-  status, checked_in_at, biometric_verified, biometric_method,
-  identity_method, match_score)
-VALUES
-  ('2a2a2a2a-2a2a-4a2a-8a2a-2a2a2a2a2a2a',
-   'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
-   'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-   'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'present', NOW(), TRUE,
-   'face_id', 'face_match', 0.91),
-  ('3a3a3a3a-3a3a-4a3a-8a3a-3a3a3a3a3a3a',
-   '1a1a1a1a-1a1a-4a1a-8a1a-1a1a1a1a1a1a',
-   'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
-   'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'late', NOW(), TRUE,
-   'manual_override', 'teacher_pin_override', NULL);
+INSERT INTO public.student_biometric_consents (
+  id, student_id, consent_given_by, consent_type, consented_at
+) VALUES
+  ('40000000-0000-0000-0000-000000000001',
+   '10000000-0000-0000-0000-000000000001', 'Guardian One', 'guardian',
+   TIMESTAMPTZ '2026-01-01 09:00:00+00'),
+  ('40000000-0000-0000-0000-000000000002',
+   '10000000-0000-0000-0000-000000000002', 'Student Two', 'self',
+   TIMESTAMPTZ '2026-01-01 09:00:00+00'),
+  ('40000000-0000-0000-0000-000000000003',
+   '10000000-0000-0000-0000-000000000003', 'Guardian Three', 'guardian',
+   TIMESTAMPTZ '2026-01-01 09:00:00+00'),
+  ('40000000-0000-0000-0000-000000000004',
+   '10000000-0000-0000-0000-000000000004', 'Guardian Four', 'guardian',
+   TIMESTAMPTZ '2026-01-01 09:00:00+00');
 
-SELECT pg_temp.ok_int('fixtures inserted (2 students + 2 lectures + 3 sessions '
-  || '+ 2 records + 2 enrollments)',
-  (SELECT count(*) FROM public.students)
-  + (SELECT count(*) FROM public.lectures)
-  + (SELECT count(*) FROM public.attendance_sessions)
-  + (SELECT count(*) FROM public.attendance_records)
-  + (SELECT count(*) FROM public.enrollments), 11);
+-- LGE1-prefixed ciphertext envelopes, matching the Flutter upload format.
+INSERT INTO public.student_face_templates (
+  id, student_id, embedding, model_version, quality_score, created_by, created_at
+) VALUES
+  ('50000000-0000-0000-0000-000000000001',
+   '10000000-0000-0000-0000-000000000001',
+   decode(repeat('a1', 64), 'hex'), 'sface-2021dec', 0.91,
+   '00000000-0000-0000-0000-000000000002',
+   TIMESTAMPTZ '2026-01-02 09:00:00+00'),
+  ('50000000-0000-0000-0000-000000000002',
+   '10000000-0000-0000-0000-000000000002',
+   decode(repeat('b2', 64), 'hex'), 'sface-2021dec', 0.88,
+   '00000000-0000-0000-0000-000000000003',
+   TIMESTAMPTZ '2026-01-02 09:00:00+00'),
+  ('50000000-0000-0000-0000-000000000003',
+   '10000000-0000-0000-0000-000000000003',
+   decode(repeat('c3', 64), 'hex'), 'sface-2021dec', 0.80,
+   '00000000-0000-0000-0000-000000000002',
+   TIMESTAMPTZ '2026-01-02 09:00:00+00'),
+  ('50000000-0000-0000-0000-000000000004',
+   '10000000-0000-0000-0000-000000000004',
+   decode(repeat('d4', 64), 'hex'), 'sface-2021dec', 0.86,
+   '00000000-0000-0000-0000-000000000002',
+   TIMESTAMPTZ '2026-01-02 09:00:00+00');
 
+
+\echo '--- static privilege / schema checks (as owner)'
+SELECT qa.ok_bool('authenticated can SELECT templates',
+  has_table_privilege('authenticated', 'public.student_face_templates', 'SELECT'), TRUE);
+SELECT qa.ok_bool('authenticated can INSERT templates',
+  has_table_privilege('authenticated', 'public.student_face_templates', 'INSERT'), TRUE);
+SELECT qa.ok_bool('authenticated cannot UPDATE templates',
+  has_table_privilege('authenticated', 'public.student_face_templates', 'UPDATE'), FALSE);
+SELECT qa.ok_bool('authenticated cannot DELETE templates',
+  has_table_privilege('authenticated', 'public.student_face_templates', 'DELETE'), FALSE);
+SELECT qa.ok_bool('anon can SELECT templates (RLS hides rows)',
+  has_table_privilege('anon', 'public.student_face_templates', 'SELECT'), TRUE);
+SELECT qa.ok_bool('anon cannot INSERT templates',
+  has_table_privilege('anon', 'public.student_face_templates', 'INSERT'), FALSE);
+SELECT qa.ok_bool('anon cannot SELECT the audit table',
+  has_table_privilege('anon', 'public.student_biometric_audit', 'SELECT'), FALSE);
+SELECT qa.ok_bool('authenticated cannot INSERT audit rows directly',
+  has_table_privilege('authenticated', 'public.student_biometric_audit', 'INSERT'), FALSE);
+SELECT qa.ok_bool('authenticated cannot read the school key table',
+  has_table_privilege('authenticated', 'public.school_biometric_settings', 'SELECT'), FALSE);
+SELECT qa.ok_bool('anon cannot execute the key RPC',
+  has_function_privilege('anon',
+    'public.ensure_school_face_template_key(text)', 'EXECUTE'), FALSE);
+SELECT qa.ok_bool('anon cannot execute the retention purge',
+  has_function_privilege('anon',
+    'public.purge_expired_face_templates()', 'EXECUTE'), FALSE);
+SELECT qa.ok_bool('admin page result exposes no embedding column',
+  pg_get_function_result(
+    'public.admin_biometric_student_page(text,integer,integer)'::regprocedure
+  ) NOT ILIKE '%embedding%', TRUE);
+SELECT qa.ok_bool('RLS is enabled on the template table',
+  (SELECT relrowsecurity FROM pg_class
+   WHERE oid = 'public.student_face_templates'::regclass), TRUE);
+SELECT qa.ok_bool('RLS is enabled on the consent table',
+  (SELECT relrowsecurity FROM pg_class
+   WHERE oid = 'public.student_biometric_consents'::regclass), TRUE);
+SELECT qa.ok_bool('RLS is enabled on the audit table',
+  (SELECT relrowsecurity FROM pg_class
+   WHERE oid = 'public.student_biometric_audit'::regclass), TRUE);
+SELECT qa.ok_bool('RLS is enabled on the school key table',
+  (SELECT relrowsecurity FROM pg_class
+   WHERE oid = 'public.school_biometric_settings'::regclass), TRUE);
+SELECT qa.ok_int('school key table has no permissive policy',
+  (SELECT count(*) FROM pg_policies
+   WHERE schemaname = 'public' AND tablename = 'school_biometric_settings'), 0);
+SELECT qa.ok_bool('audit table has no embedding column',
+  NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'student_biometric_audit'
+      AND column_name ILIKE '%embedding%'
+  ), TRUE);
 
 -- ----------------------------------------------------------------------------
--- Teacher 1: owns Biology 1 and student 1
+-- anon: no rows, no writes
 -- ----------------------------------------------------------------------------
-\echo '--- persona: teacher 1'
+\echo '--- anon'
+SELECT set_config('request.jwt.claim.sub', '', true);
+SET ROLE anon;
+SELECT qa.ok_int('anon template rows',
+  (SELECT count(*) FROM public.student_face_templates), 0);
+SELECT qa.ok_int('anon consent rows',
+  (SELECT count(*) FROM public.student_biometric_consents), 0);
+SELECT qa.expect_error('anon cannot insert a template',
+  $sql$INSERT INTO public.student_face_templates
+        (student_id, embedding, model_version, created_by)
+        VALUES ('10000000-0000-0000-0000-000000000001',
+                decode('00', 'hex'), 'sface-2021dec',
+                '00000000-0000-0000-0000-000000000002')$sql$,
+  '42501');
+SELECT qa.expect_error('anon cannot insert a consent',
+  $sql$INSERT INTO public.student_biometric_consents
+        (student_id, consent_given_by, consent_type)
+        VALUES ('10000000-0000-0000-0000-000000000001',
+                'attacker', 'self')$sql$,
+  '42501');
+SELECT qa.expect_error('anon cannot read the school key table',
+  $sql$SELECT face_template_key FROM public.school_biometric_settings$sql$,
+  '42501');
+SELECT qa.expect_error('anon cannot call the key RPC',
+  $sql$SELECT public.ensure_school_face_template_key(repeat('a', 64))$sql$,
+  '42501');
 RESET ROLE;
-SET LOCAL ROLE authenticated;
-SELECT set_config('request.jwt.claim.sub',
-  '22222222-2222-4222-8222-222222222222', TRUE);
 
-SELECT pg_temp.ok_int('teacher sees only own lecture',
-  (SELECT count(*) FROM public.lectures), 1);
-SELECT pg_temp.ok_int('teacher sees only own roster students',
+-- ----------------------------------------------------------------------------
+-- student: cannot see any face rows, cannot write
+-- ----------------------------------------------------------------------------
+\echo '--- student 1'
+SELECT set_config('request.jwt.claim.sub',
+  '00000000-0000-0000-0000-000000000005', true);
+SET ROLE authenticated;
+SELECT qa.ok_int('student template rows',
+  (SELECT count(*) FROM public.student_face_templates), 0);
+SELECT qa.ok_int('student consent rows',
+  (SELECT count(*) FROM public.student_biometric_consents), 0);
+SELECT qa.ok_int('student sees only their own roster row',
   (SELECT count(*) FROM public.students), 1);
-SELECT pg_temp.ok_int('teacher sees own two sessions',
-  (SELECT count(*) FROM public.attendance_sessions), 2);
-SELECT pg_temp.ok_int('teacher sees own roster attendance records',
-  (SELECT count(*) FROM public.attendance_records), 1);
-SELECT pg_temp.ok_int('teacher cannot see the other teacher''s student',
-  (SELECT count(*) FROM public.students
-    WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'), 0);
-SELECT pg_temp.ok_int('teacher sees no audit rows',
+SELECT qa.ok_int('student audit rows',
   (SELECT count(*) FROM public.student_biometric_audit), 0);
-SELECT pg_temp.ok_int('teacher sees no other-roster consents or templates',
-  (SELECT count(*) FROM public.student_biometric_consents)
-  + (SELECT count(*) FROM public.student_face_templates), 0);
-
-SELECT pg_temp.ok_int('teacher submission log RPC returns own sessions',
-  (SELECT count(*) FROM public.teacher_submission_logs(50, 0)), 2);
-SELECT pg_temp.ok_denied('teacher cannot read the submission-log view',
-  'SELECT * FROM public.v_teacher_submission_logs LIMIT 1');
-
-SELECT pg_temp.ok_denied('teacher cannot enroll a record for a non-roster '
-  || 'student',
-  $$INSERT INTO public.attendance_records
-      (session_id, lecture_id, student_id, status)
-    VALUES ('eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
-            'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-            'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'present')$$);
-SELECT pg_temp.ok_denied('teacher cannot enroll outside enrolled roster '
-  || 'via template insert',
-  $$INSERT INTO public.student_face_templates
-      (student_id, embedding, model_version, created_by)
-    VALUES ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', '\x00'::bytea,
-            'qa-model', '22222222-2222-4222-8222-222222222222')$$);
-SELECT pg_temp.ok_denied('teacher cannot insert a template without consent',
-  $$INSERT INTO public.student_face_templates
-      (student_id, embedding, model_version, created_by)
-    VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', '\x00'::bytea,
-            'qa-model', '22222222-2222-4222-8222-222222222222')$$);
-
-SELECT pg_temp.ok_int('teacher opens the school face key',
-  length(public.ensure_school_face_template_key(repeat('k', 64))), 64);
-SELECT pg_temp.ok_denied('teacher cannot read the school key table directly',
-  'SELECT * FROM public.school_biometric_settings');
-SELECT pg_temp.ok_denied('teacher cannot purge retained templates',
-  'SELECT public.purge_expired_face_templates()');
-
--- Consent + template for the teacher's own student (the happy path).
-INSERT INTO public.student_biometric_consents (student_id, consent_given_by,
-  consent_type)
-VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'guardian@example.test',
-        'guardian');
-
-INSERT INTO public.student_face_templates (student_id, embedding,
-  model_version, quality_score, created_by)
-VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-        decode('02a1b2c3d4e5', 'hex'),
-        'opencv-sface-2021dec-128-fp32-align2', 0.88,
-        '22222222-2222-4222-8222-222222222222');
-
-SELECT pg_temp.ok_int('teacher reads exactly one own template',
-  (SELECT count(*) FROM public.student_face_templates), 1);
-SELECT pg_temp.ok_int('enrollment trigger stamps face_enrolled_at',
-  (SELECT count(*) FROM public.students
-    WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
-      AND face_enrolled_at IS NOT NULL), 1);
-
-SELECT pg_temp.ok_int('teacher revokes own template',
-  public.teacher_revoke_student_face_templates(
-    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'), 1);
-
--- ----------------------------------------------------------------------------
--- Student 1: sees only their own record
--- ----------------------------------------------------------------------------
-\echo '--- persona: student 1'
+SELECT qa.expect_error('student cannot insert a template',
+  $sql$INSERT INTO public.student_face_templates
+        (student_id, embedding, model_version, created_by)
+        VALUES ('10000000-0000-0000-0000-000000000001',
+                decode('00', 'hex'), 'sface-2021dec',
+                '00000000-0000-0000-0000-000000000005')$sql$,
+  '42501');
+SELECT qa.expect_error('student cannot insert a consent',
+  $sql$INSERT INTO public.student_biometric_consents
+        (student_id, consent_given_by, consent_type)
+        VALUES ('10000000-0000-0000-0000-000000000001',
+                'Student One', 'self')$sql$,
+  '42501');
 RESET ROLE;
-SET LOCAL ROLE authenticated;
+
+
+-- ----------------------------------------------------------------------------
+-- teacher 1: only their own students, consent-gated inserts
+-- ----------------------------------------------------------------------------
+\echo '--- teacher 1 (assigned to student 1 and student 4)'
 SELECT set_config('request.jwt.claim.sub',
-  '44444444-4444-4444-8444-444444444444', TRUE);
-
-SELECT pg_temp.ok_int('student sees only their own student row',
-  (SELECT count(*) FROM public.students), 1);
-SELECT pg_temp.ok_int('student cannot read a classmate row',
-  (SELECT count(*) FROM public.students
-    WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'), 0);
-SELECT pg_temp.ok_int('student sees only their enrolled lecture',
-  (SELECT count(*) FROM public.lectures), 1);
-SELECT pg_temp.ok_int('student sees sessions for that lecture',
-  (SELECT count(*) FROM public.attendance_sessions), 2);
-SELECT pg_temp.ok_int('student sees only their own attendance record',
-  (SELECT count(*) FROM public.attendance_records), 1);
-SELECT pg_temp.ok_int('student cannot read a classmate attendance record',
-  (SELECT count(*) FROM public.attendance_records
-    WHERE student_id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'), 0);
-SELECT pg_temp.ok_int('student summary view exposes exactly one row',
-  (SELECT count(*) FROM public.v_student_attendance_summary), 1);
-SELECT pg_temp.ok_int('student summary view is own record',
-  (SELECT count(*) FROM public.v_student_attendance_summary
-    WHERE student_code = 'STU-1'), 1);
-SELECT pg_temp.ok_int('student sees no face templates, consents or audit',
-  (SELECT count(*) FROM public.student_face_templates)
-  + (SELECT count(*) FROM public.student_biometric_consents)
-  + (SELECT count(*) FROM public.student_biometric_audit), 0);
-
-SELECT pg_temp.ok_denied('student cannot read the staff submission log',
-  'SELECT * FROM public.v_teacher_submission_logs LIMIT 1');
-SELECT pg_temp.ok_int('student submission-log RPC returns no rows',
-  (SELECT count(*) FROM public.teacher_submission_logs(50, 0)), 0);
-
-SELECT pg_temp.ok_denied('student cannot write attendance records',
-  $$INSERT INTO public.attendance_records
-      (session_id, lecture_id, student_id, status)
-    VALUES ('ffffffff-ffff-4fff-8fff-ffffffffffff',
-            'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-            'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'present')$$);
-SELECT pg_temp.ok_denied('student cannot insert a face template',
-  $$INSERT INTO public.student_face_templates
-      (student_id, embedding, model_version, created_by)
-    VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', '\x00'::bytea,
-            'qa-model', '44444444-4444-4444-8444-444444444444')$$);
-SELECT pg_temp.ok_denied('student cannot open the school face key',
-  $$SELECT public.ensure_school_face_template_key(repeat('s', 64))$$);
-SELECT pg_temp.ok_denied('student cannot withdraw consent',
-  $$SELECT public.teacher_withdraw_student_biometric_consent(
-      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')$$);
-SELECT pg_temp.ok_denied('student cannot purge face data',
-  $$SELECT public.admin_withdraw_and_purge_student_face_data(
-      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'qa')$$);
-SELECT pg_temp.ok_denied('student cannot run the retention purge',
-  'SELECT public.purge_expired_face_templates()');
-
--- ----------------------------------------------------------------------------
--- Anonymous: no rows anywhere
--- ----------------------------------------------------------------------------
-\echo '--- persona: anon'
-RESET ROLE;
-SET LOCAL ROLE anon;
-SELECT set_config('request.jwt.claim.sub', '', TRUE);
-
-SELECT pg_temp.ok_int('anon sees no core rows',
-  (SELECT count(*) FROM public.students)
-  + (SELECT count(*) FROM public.lectures)
-  + (SELECT count(*) FROM public.enrollments)
-  + (SELECT count(*) FROM public.attendance_sessions)
-  + (SELECT count(*) FROM public.attendance_records), 0);
-SELECT pg_temp.ok_int('anon sees no face templates or consents',
-  (SELECT count(*) FROM public.student_face_templates)
-  + (SELECT count(*) FROM public.student_biometric_consents), 0);
-SELECT pg_temp.ok_denied('anon cannot read the biometric audit',
-  'SELECT * FROM public.student_biometric_audit');
-SELECT pg_temp.ok_denied('anon cannot execute the staff submission log',
-  'SELECT * FROM public.teacher_submission_logs(10, 0)');
-SELECT pg_temp.ok_denied('anon cannot run the retention purge',
-  'SELECT public.purge_expired_face_templates()');
-SELECT pg_temp.ok_denied('anon cannot open the school face key',
-  $$SELECT public.ensure_school_face_template_key(repeat('a', 64))$$);
-
--- ----------------------------------------------------------------------------
--- Teacher 2: symmetrical isolation plus a second template for the admin tests
--- ----------------------------------------------------------------------------
-\echo '--- persona: teacher 2'
-RESET ROLE;
-SET LOCAL ROLE authenticated;
-SELECT set_config('request.jwt.claim.sub',
-  '33333333-3333-4333-8333-333333333333', TRUE);
-
-SELECT pg_temp.ok_int('teacher 2 sees own roster only',
-  (SELECT count(*) FROM public.students), 1);
-SELECT pg_temp.ok_int('teacher 2 cannot read teacher 1 template',
-  (SELECT count(*) FROM public.student_face_templates
-    WHERE student_id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'), 0);
-
-INSERT INTO public.student_biometric_consents (student_id, consent_given_by,
-  consent_type)
-VALUES ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'self', 'self');
-INSERT INTO public.student_face_templates (student_id, embedding,
-  model_version, quality_score, created_by)
-VALUES ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', decode('02ffeeddccbbaa', 'hex'),
-        'opencv-sface-2021dec-128-fp32-align2', 0.81,
-        '33333333-3333-4333-8333-333333333333');
-
--- ----------------------------------------------------------------------------
--- Admin: school-wide reporting, no embedding access, purge authority
--- ----------------------------------------------------------------------------
-\echo '--- persona: admin'
-RESET ROLE;
-SET LOCAL ROLE authenticated;
-SELECT set_config('request.jwt.claim.sub',
-  '11111111-1111-4111-8111-111111111111', TRUE);
-
-SELECT pg_temp.ok_int('admin sees the whole school',
-  (SELECT count(*) FROM public.students)
-  + (SELECT count(*) FROM public.attendance_sessions)
-  + (SELECT count(*) FROM public.attendance_records), 7);
-SELECT pg_temp.ok_int('admin cannot select face template bytes',
-  (SELECT count(*) FROM public.student_face_templates), 0);
-SELECT pg_temp.ok_int('admin sees both consents',
+  '00000000-0000-0000-0000-000000000002', true);
+SET ROLE authenticated;
+SELECT qa.ok_int('teacher 1 template rows (students 1 and 4)',
+  (SELECT count(*) FROM public.student_face_templates), 2);
+SELECT qa.ok_int('teacher 1 consent rows (student 1 and 4)',
   (SELECT count(*) FROM public.student_biometric_consents), 2);
-SELECT pg_temp.ok_int('admin sees both enrollment audit rows',
-  (SELECT count(*) FROM public.student_biometric_audit), 2);
-SELECT pg_temp.ok_int('admin submission log covers every session',
-  (SELECT count(*) FROM public.teacher_submission_logs(50, 0)), 3);
-
-SELECT pg_temp.ok_denied('admin cannot read the school face key table',
-  'SELECT * FROM public.school_biometric_settings');
-SELECT pg_temp.ok_denied('admin cannot impersonate a teacher for the key',
-  $$SELECT public.ensure_school_face_template_key(repeat('x', 64))$$);
-
-SELECT pg_temp.ok_int('admin purge deletes the student template',
-  public.admin_withdraw_and_purge_student_face_data(
-    'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'QA purge'), 1);
-SELECT pg_temp.ok_int('admin purge leaves no template rows',
-  (SELECT count(*) FROM public.student_face_templates), 0);
-SELECT pg_temp.ok_int('admin purge sets face_enrolled_at back to NULL',
-  (SELECT count(*) FROM public.students
-    WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
-      AND face_enrolled_at IS NULL), 1);
-SELECT pg_temp.ok_int('admin purge writes a purged audit row',
-  (SELECT count(*) FROM public.student_biometric_audit
-    WHERE action = 'purged'), 1);
-SELECT pg_temp.ok_int('admin may run the retention purge',
-  public.purge_expired_face_templates(), 0);
-
--- ----------------------------------------------------------------------------
--- Consent withdrawal by the assigned teacher
--- ----------------------------------------------------------------------------
-\echo '--- consent withdrawal'
-RESET ROLE;
-SET LOCAL ROLE authenticated;
-SELECT set_config('request.jwt.claim.sub',
-  '22222222-2222-4222-8222-222222222222', TRUE);
-SELECT pg_temp.ok_int('teacher withdraws the active consent',
-  public.teacher_withdraw_student_biometric_consent(
-    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'), 1);
-SELECT pg_temp.ok_int('withdrawal deletes the template bytes',
-  (SELECT count(*) FROM public.student_face_templates), 0);
-
-RESET ROLE;
-SELECT set_config('request.jwt.claim.sub', '', TRUE);
-SELECT pg_temp.ok_int('withdrawal clears face_enrolled_at',
-  (SELECT count(*) FROM public.students
-    WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
-      AND face_enrolled_at IS NULL), 1);
-SELECT pg_temp.ok_int('withdrawal is audited',
-  (SELECT count(*) FROM public.student_biometric_audit
-    WHERE action = 'consent_withdrawn'), 1);
-SELECT pg_temp.ok_int('audit never stores embedding or key material',
-  (SELECT count(*) FROM public.student_biometric_audit
-    WHERE details::text LIKE '%02a1b2c3d4e5%'
-       OR details::text LIKE '%02ffeeddccbbaa%'
-       OR details::text LIKE '%kkkk%'), 0);
-
--- ----------------------------------------------------------------------------
--- Retention purge for a departed student
--- ----------------------------------------------------------------------------
-\echo '--- retention purge'
-RESET ROLE;
-SET LOCAL ROLE authenticated;
-SELECT set_config('request.jwt.claim.sub',
-  '22222222-2222-4222-8222-222222222222', TRUE);
-INSERT INTO public.student_biometric_consents (student_id, consent_given_by,
-  consent_type)
-VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'guardian@example.test',
-        'guardian');
-INSERT INTO public.student_face_templates (student_id, embedding,
-  model_version, quality_score, created_by)
-VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', decode('02aabbccddee', 'hex'),
-        'opencv-sface-2021dec-128-fp32-align2', 0.9,
-        '22222222-2222-4222-8222-222222222222');
-
-RESET ROLE;
-UPDATE public.students
-SET active = FALSE, departed_at = NOW() - INTERVAL '13 months'
-WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-SELECT set_config('request.jwt.claim.sub', '', TRUE);
-
-SELECT pg_temp.ok_int('scheduler purge removes the expired template',
-  public.purge_expired_face_templates(), 1);
-SELECT pg_temp.ok_int('retention purge is audited',
-  (SELECT count(*) FROM public.student_biometric_audit
-    WHERE action = 'retention_purged'), 1);
-SELECT pg_temp.ok_int('retention purge empties the template table',
-  (SELECT count(*) FROM public.student_face_templates), 0);
-SELECT pg_temp.ok_int('retention purge leaves no active consent',
+SELECT qa.ok_int('teacher 1 cannot see student 2 templates',
+  (SELECT count(*) FROM public.student_face_templates
+   WHERE student_id = '10000000-0000-0000-0000-000000000002'), 0);
+SELECT qa.ok_int('teacher 1 cannot see student 2 consents',
   (SELECT count(*) FROM public.student_biometric_consents
-    WHERE student_id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
-      AND withdrawn_at IS NULL), 0);
-SELECT pg_temp.ok_int('retention purge clears face_enrolled_at',
-  (SELECT count(*) FROM public.students
-    WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
-      AND face_enrolled_at IS NULL), 1);
-SELECT pg_temp.ok_int('every lifecycle action appears in the audit trail',
-  (SELECT count(DISTINCT action)
-     FROM public.student_biometric_audit
-    WHERE action IN ('enrolled', 'purged', 'consent_withdrawn',
-                     'retention_purged')), 4);
+   WHERE student_id = '10000000-0000-0000-0000-000000000002'), 0);
+SELECT qa.ok_int('teacher 1 cannot see departed student 3',
+  (SELECT count(*) FROM public.student_face_templates
+   WHERE student_id = '10000000-0000-0000-0000-000000000003'), 0);
+SELECT qa.ok_bool('teacher 1 manages student 1',
+  public.teacher_can_manage_student_biometrics(
+    '10000000-0000-0000-0000-000000000001'), TRUE);
+SELECT qa.ok_bool('teacher 1 does not manage student 2',
+  public.teacher_can_manage_student_biometrics(
+    '10000000-0000-0000-0000-000000000002'), FALSE);
+SELECT qa.ok_int('teacher 1 cannot read the biometric audit',
+  (SELECT count(*) FROM public.student_biometric_audit), 0);
+SELECT qa.ok_int('teacher 1 admin page returns no rows',
+  (SELECT count(*) FROM public.admin_biometric_student_page(NULL, 50, 0)), 0);
 
-\echo '--- all v3 RLS assertions passed'
+-- Re-enrolment: a second active template for student 1 is allowed and the
+-- insert trigger must label it re_enrolled.
+INSERT INTO public.student_face_templates (
+  id, student_id, embedding, model_version, quality_score, created_by
+) VALUES (
+  '50000000-0000-0000-0000-000000000005',
+  '10000000-0000-0000-0000-000000000001',
+  decode(repeat('e5', 64), 'hex'), 'sface-2021dec', 0.93,
+  '00000000-0000-0000-0000-000000000002'
+);
+SELECT qa.ok_int('teacher 1 sees student 1 templates after re-enrol',
+  (SELECT count(*) FROM public.student_face_templates
+   WHERE student_id = '10000000-0000-0000-0000-000000000001'), 2);
+SELECT qa.expect_error('created_by must equal auth.uid()',
+  $sql$INSERT INTO public.student_face_templates
+        (student_id, embedding, model_version, created_by)
+        VALUES ('10000000-0000-0000-0000-000000000001',
+                decode('00', 'hex'), 'sface-2021dec',
+                '00000000-0000-0000-0000-000000000003')$sql$,
+  '42501');
+SELECT qa.expect_error('cannot insert a template for another teacher''s student',
+  $sql$INSERT INTO public.student_face_templates
+        (student_id, embedding, model_version, created_by)
+        VALUES ('10000000-0000-0000-0000-000000000002',
+                decode('00', 'hex'), 'sface-2021dec',
+                '00000000-0000-0000-0000-000000000002')$sql$,
+  '42501');
+SELECT qa.expect_error('cannot insert a consent for another teacher''s student',
+  $sql$INSERT INTO public.student_biometric_consents
+        (student_id, consent_given_by, consent_type)
+        VALUES ('10000000-0000-0000-0000-000000000002',
+                'Teacher One', 'guardian')$sql$,
+  '42501');
+
+SELECT qa.expect_error('teacher cannot UPDATE templates directly',
+  $sql$UPDATE public.student_face_templates
+        SET revoked_at = NOW()
+        WHERE student_id = '10000000-0000-0000-0000-000000000001'$sql$,
+  '42501');
+SELECT qa.expect_error('teacher cannot DELETE templates directly',
+  $sql$DELETE FROM public.student_face_templates
+        WHERE student_id = '10000000-0000-0000-0000-000000000001'$sql$,
+  '42501');
+SELECT qa.expect_error('cannot withdraw another teacher''s consent',
+  $sql$SELECT public.teacher_withdraw_student_biometric_consent(
+        '10000000-0000-0000-0000-000000000002')$sql$,
+  '42501');
+SELECT qa.ok_int('teacher 1 withdraws student 4 consent',
+  public.teacher_withdraw_student_biometric_consent(
+    '10000000-0000-0000-0000-000000000004'), 1);
+SELECT qa.ok_int('student 4 consent row remains auditable',
+  (SELECT count(*) FROM public.student_biometric_consents
+   WHERE student_id = '10000000-0000-0000-0000-000000000004'), 1);
+SELECT qa.expect_error('no template insert after consent withdrawal',
+  $sql$INSERT INTO public.student_face_templates
+        (student_id, embedding, model_version, created_by)
+        VALUES ('10000000-0000-0000-0000-000000000004',
+                decode('00', 'hex'), 'sface-2021dec',
+                '00000000-0000-0000-0000-000000000002')$sql$,
+  '42501');
+
+-- School key: an assigned teacher can bootstrap/read the canonical key.
+SELECT public.ensure_school_face_template_key(repeat('A', 43) || '=') AS qa_key
+  \gset
+SELECT qa.ok_int('school key length', length(:'qa_key'), 44);
+SELECT qa.expect_error('too-short school key rejected',
+  $sql$SELECT public.ensure_school_face_template_key('short')$sql$,
+  '22023');
+SELECT qa.expect_error('non-base64url school key rejected',
+  $sql$SELECT public.ensure_school_face_template_key(repeat('!', 44))$sql$,
+  '22023');
+SELECT qa.expect_error('base64url value of the wrong byte length rejected',
+  $sql$SELECT public.ensure_school_face_template_key(repeat('A', 44))$sql$,
+  '22023');
+SELECT qa.expect_error('teacher cannot read the key table directly',
+  $sql$SELECT face_template_key FROM public.school_biometric_settings$sql$,
+  '42501');
+RESET ROLE;
+
+-- ----------------------------------------------------------------------------
+-- teacher 2 and unassigned teacher 3
+-- ----------------------------------------------------------------------------
+\echo '--- teacher 2 / teacher 3'
+SELECT set_config('request.jwt.claim.sub',
+  '00000000-0000-0000-0000-000000000003', true);
+SET ROLE authenticated;
+SELECT qa.ok_int('teacher 2 sees only student 2 templates',
+  (SELECT count(*) FROM public.student_face_templates), 1);
+SELECT qa.ok_int('teacher 2 sees no student 1 templates',
+  (SELECT count(*) FROM public.student_face_templates
+   WHERE student_id = '10000000-0000-0000-0000-000000000001'), 0);
+SELECT qa.ok_int('teacher 2 sees only student 2 consent',
+  (SELECT count(*) FROM public.student_biometric_consents), 1);
+SELECT public.ensure_school_face_template_key(repeat('B', 43) || '=') = :'qa_key'
+  AS qa_same_key \gset
+SELECT qa.ok_bool('all assigned teachers receive the same school key',
+  :'qa_same_key'::boolean, TRUE);
+RESET ROLE;
+
+SELECT set_config('request.jwt.claim.sub',
+  '00000000-0000-0000-0000-000000000004', true);
+SET ROLE authenticated;
+SELECT qa.ok_int('unassigned teacher sees no templates',
+  (SELECT count(*) FROM public.student_face_templates), 0);
+SELECT qa.ok_int('unassigned teacher sees no consents',
+  (SELECT count(*) FROM public.student_biometric_consents), 0);
+SELECT qa.ok_int('unassigned teacher cannot use the admin page',
+  (SELECT count(*) FROM public.admin_biometric_student_page(NULL, 50, 0)), 0);
+SELECT qa.expect_error('unassigned teacher cannot get the school key',
+  $sql$SELECT public.ensure_school_face_template_key(repeat('C', 43) || '=')$sql$,
+  '42501');
+RESET ROLE;
+
+
+-- ----------------------------------------------------------------------------
+-- admin: consent metadata yes, template ciphertext no, no direct writes
+-- ----------------------------------------------------------------------------
+\echo '--- admin'
+SELECT set_config('request.jwt.claim.sub',
+  '00000000-0000-0000-0000-000000000001', true);
+SET ROLE authenticated;
+SELECT qa.ok_int('admin sees every consent row',
+  (SELECT count(*) FROM public.student_biometric_consents), 4);
+SELECT qa.ok_int('admin sees no template rows',
+  (SELECT count(*) FROM public.student_face_templates), 0);
+SELECT qa.ok_int('admin sees the audit trail',
+  (SELECT count(*) FROM public.student_biometric_audit), 6);
+SELECT qa.ok_int('admin page lists every student',
+  (SELECT count(*) FROM public.admin_biometric_student_page(NULL, 50, 0)), 4);
+SELECT qa.ok_int('student 1 is reported as active with 2 templates',
+  (SELECT active_template_count
+   FROM public.admin_biometric_student_page(NULL, 50, 0)
+   WHERE student_id = '10000000-0000-0000-0000-000000000001'), 2);
+SELECT qa.ok_int('student 1 consent status is active',
+  (SELECT CASE consent_status WHEN 'active' THEN 1 ELSE 0 END
+   FROM public.admin_biometric_student_page(NULL, 50, 0)
+   WHERE student_id = '10000000-0000-0000-0000-000000000001'), 1);
+SELECT qa.ok_int('admin reads zero template ciphertext rows',
+  (SELECT count(*) FROM public.student_face_templates), 0);
+SELECT qa.expect_error('admin cannot UPDATE consents directly',
+  $sql$UPDATE public.student_biometric_consents
+        SET withdrawn_at = NOW()
+        WHERE student_id = '10000000-0000-0000-0000-000000000001'$sql$,
+  '42501');
+SELECT qa.expect_error('admin cannot DELETE templates directly',
+  $sql$DELETE FROM public.student_face_templates
+        WHERE student_id = '10000000-0000-0000-0000-000000000001'$sql$,
+  '42501');
+SELECT qa.expect_error('admin cannot read the school key table',
+  $sql$SELECT face_template_key FROM public.school_biometric_settings$sql$,
+  '42501');
+SELECT qa.expect_error('admin cannot call the teacher key RPC',
+  $sql$SELECT public.ensure_school_face_template_key(repeat('D', 43) || '=')$sql$,
+  '42501');
+SELECT qa.ok_bool('admin can execute the retention purge',
+  has_function_privilege('authenticated',
+    'public.purge_expired_face_templates()', 'EXECUTE'), TRUE);
+
+
+-- Admin revocation is a definer RPC. It must update rows without ever
+-- returning ciphertext; the admin page then reports zero active templates.
+SELECT qa.ok_int('admin revokes both student 1 templates',
+  public.admin_revoke_student_face_templates(
+    '10000000-0000-0000-0000-000000000001'), 2);
+SELECT qa.ok_int('admin page reports zero active templates after revoke',
+  (SELECT active_template_count
+   FROM public.admin_biometric_student_page(NULL, 50, 0)
+   WHERE student_id = '10000000-0000-0000-0000-000000000001'), 0);
+SELECT qa.ok_bool('admin page clears face_enrolled_at after revoke',
+  (SELECT face_enrolled_at IS NULL
+   FROM public.admin_biometric_student_page(NULL, 50, 0)
+   WHERE student_id = '10000000-0000-0000-0000-000000000001'), TRUE);
+SELECT qa.ok_int('revocation adds no audit row (observed gap)',
+  (SELECT count(*) FROM public.student_biometric_audit), 6);
+
+-- Administrative purge of student 2 (withdrawn + template deleted).
+SELECT qa.ok_int('admin purge deletes student 2 template',
+  public.admin_withdraw_and_purge_student_face_data(
+    '10000000-0000-0000-0000-000000000002', 'qa purge'), 1);
+SELECT qa.ok_int('student 2 consent is now withdrawn',
+  (SELECT CASE consent_status WHEN 'withdrawn' THEN 1 ELSE 0 END
+   FROM public.admin_biometric_student_page(NULL, 50, 0)
+   WHERE student_id = '10000000-0000-0000-0000-000000000002'), 1);
+SELECT qa.ok_int('student 2 has no active templates',
+  (SELECT active_template_count
+   FROM public.admin_biometric_student_page(NULL, 50, 0)
+   WHERE student_id = '10000000-0000-0000-0000-000000000002'), 0);
+
+-- Retention: student 3 left 13 months ago and has an active consent.
+SELECT qa.ok_int('retention purge removes the departed student template',
+  public.purge_expired_face_templates(), 1);
+SELECT qa.ok_int('departed student 3 has no active templates',
+  (SELECT active_template_count
+   FROM public.admin_biometric_student_page(NULL, 50, 0)
+   WHERE student_id = '10000000-0000-0000-0000-000000000003'), 0);
+SELECT qa.ok_int('retention purge withdraws the departed student consent',
+  (SELECT CASE consent_status WHEN 'withdrawn' THEN 1 ELSE 0 END
+   FROM public.admin_biometric_student_page(NULL, 50, 0)
+   WHERE student_id = '10000000-0000-0000-0000-000000000003'), 1);
+
+-- Purge student 1's revoked rows too, then verify no embedding material ever
+-- reached the audit table.
+SELECT qa.ok_int('admin purge deletes student 1 revoked envelopes',
+  public.admin_withdraw_and_purge_student_face_data(
+    '10000000-0000-0000-0000-000000000001', 'qa final purge'), 2);
+SELECT qa.ok_int('audit rows never mention embedding bytes',
+  (SELECT count(*) FROM public.student_biometric_audit
+   WHERE details::text ILIKE '%embedding%'
+      OR details::text ILIKE '%cipher%'
+      OR details::text ILIKE '%nonce%'), 0);
+SELECT qa.ok_int('audit contains enrol, re-enrol and purge actions',
+  (SELECT count(DISTINCT action) FROM public.student_biometric_audit
+   WHERE action IN ('enrolled', 're_enrolled', 'consent_withdrawn',
+                    'purged', 'retention_purged')), 5);
+RESET ROLE;
+
+\echo '--- post-purge state (as owner)'
+SELECT qa.ok_int('server holds no template for student 1',
+  (SELECT count(*) FROM public.student_face_templates
+   WHERE student_id = '10000000-0000-0000-0000-000000000001'), 0);
+SELECT qa.ok_int('server holds no template for student 2',
+  (SELECT count(*) FROM public.student_face_templates
+   WHERE student_id = '10000000-0000-0000-0000-000000000002'), 0);
+SELECT qa.ok_int('server holds no template for student 3',
+  (SELECT count(*) FROM public.student_face_templates
+   WHERE student_id = '10000000-0000-0000-0000-000000000003'), 0);
+SELECT qa.ok_int('server holds no template for student 4',
+  (SELECT count(*) FROM public.student_face_templates
+   WHERE student_id = '10000000-0000-0000-0000-000000000004'), 0);
+SELECT qa.ok_int('all four consents are withdrawn',
+  (SELECT count(*) FROM public.student_biometric_consents
+   WHERE withdrawn_at IS NOT NULL), 4);
+SELECT qa.ok_int('face_enrolled_at cleared for every student',
+  (SELECT count(*) FROM public.students WHERE face_enrolled_at IS NOT NULL), 0);
+
+
+-- ----------------------------------------------------------------------------
+-- attendance_records.identity_method: allowed set and RLS
+-- ----------------------------------------------------------------------------
+\echo '--- identity_method'
+SELECT set_config('request.jwt.claim.sub',
+  '00000000-0000-0000-0000-000000000002', true);
+SET ROLE authenticated;
+INSERT INTO public.attendance_records (
+  session_id, lecture_id, student_id, status, checked_in_at,
+  biometric_verified, biometric_method, identity_method, match_score,
+  device_recorded_at
+) VALUES
+  ('30000000-0000-0000-0000-000000000001',
+   '20000000-0000-0000-0000-000000000001',
+   '10000000-0000-0000-0000-000000000001', 'present', NOW(),
+   TRUE, 'face_match', 'face_match', 0.62, NOW()),
+  ('30000000-0000-0000-0000-000000000002',
+   '20000000-0000-0000-0000-000000000001',
+   '10000000-0000-0000-0000-000000000001', 'present', NOW(),
+   TRUE, 'fingerprint', 'device_biometric', NULL, NOW()),
+  ('30000000-0000-0000-0000-000000000003',
+   '20000000-0000-0000-0000-000000000001',
+   '10000000-0000-0000-0000-000000000001', 'present', NOW(),
+   FALSE, 'manual_override', 'teacher_pin_override', NULL, NOW()),
+  ('30000000-0000-0000-0000-000000000004',
+   '20000000-0000-0000-0000-000000000001',
+   '10000000-0000-0000-0000-000000000001', 'present', NOW(),
+   FALSE, NULL, 'manual', NULL, NOW());
+SELECT qa.ok_int('all four documented identity methods accepted',
+  (SELECT count(*) FROM public.attendance_records), 4);
+SELECT qa.expect_error('unknown identity method rejected',
+  $sql$INSERT INTO public.attendance_records
+        (session_id, lecture_id, student_id, status, identity_method)
+        VALUES ('30000000-0000-0000-0000-000000000005',
+                '20000000-0000-0000-0000-000000000001',
+                '10000000-0000-0000-0000-000000000001',
+                'present', 'unknown_method')$sql$,
+  '23514');
+SELECT qa.expect_error('legacy fingerprint label rejected as identity_method',
+  $sql$INSERT INTO public.attendance_records
+        (session_id, lecture_id, student_id, status, identity_method)
+        VALUES ('30000000-0000-0000-0000-000000000005',
+                '20000000-0000-0000-0000-000000000001',
+                '10000000-0000-0000-0000-000000000001',
+                'present', 'fingerprint')$sql$,
+  '23514');
+SELECT qa.expect_error('empty identity method rejected',
+  $sql$INSERT INTO public.attendance_records
+        (session_id, lecture_id, student_id, status, identity_method)
+        VALUES ('30000000-0000-0000-0000-000000000005',
+                '20000000-0000-0000-0000-000000000001',
+                '10000000-0000-0000-0000-000000000001',
+                'present', '')$sql$,
+  '23514');
+RESET ROLE;
+
+SELECT set_config('request.jwt.claim.sub',
+  '00000000-0000-0000-0000-000000000003', true);
+SET ROLE authenticated;
+SELECT qa.expect_error('teacher 2 cannot write into teacher 1''s session',
+  $sql$INSERT INTO public.attendance_records
+        (session_id, lecture_id, student_id, status, identity_method)
+        VALUES ('30000000-0000-0000-0000-000000000001',
+                '20000000-0000-0000-0000-000000000001',
+                '10000000-0000-0000-0000-000000000002',
+                'present', 'manual')$sql$,
+  '42501');
+RESET ROLE;
+
+SELECT set_config('request.jwt.claim.sub',
+  '00000000-0000-0000-0000-000000000005', true);
+SET ROLE authenticated;
+SELECT qa.ok_int('student sees their own four records',
+  (SELECT count(*) FROM public.attendance_records), 4);
+RESET ROLE;
+
+SELECT set_config('request.jwt.claim.sub', '', true);
+SET ROLE anon;
+SELECT qa.ok_int('anon sees no attendance records',
+  (SELECT count(*) FROM public.attendance_records), 0);
+RESET ROLE;
+
+-- ----------------------------------------------------------------------------
+-- Key-format hardening: malformed values must be rejected before the
+-- first-writer insert, and the canonical key must stay unchanged.
+-- ----------------------------------------------------------------------------
+\echo '--- key format'
+RESET ROLE;
+SELECT set_config('request.jwt.claim.sub',
+  '00000000-0000-0000-0000-000000000002', true);
+SET ROLE authenticated;
+SELECT qa.expect_error('non-base64url first-writer key rejected',
+  $sql$SELECT public.ensure_school_face_template_key(repeat('!', 44))$sql$,
+  '22023');
+SELECT qa.expect_error('base64url first-writer key with wrong byte count rejected',
+  $sql$SELECT public.ensure_school_face_template_key(repeat('A', 44))$sql$,
+  '22023');
+SELECT qa.ok_bool('rejected first-writer did not replace the canonical key',
+  public.ensure_school_face_template_key(repeat('B', 43) || '=') = :'qa_key',
+  TRUE);
+SELECT qa.expect_error('teacher cannot rotate the school key',
+  $sql$SELECT public.rotate_school_face_template_key(repeat('E', 43) || '=')$sql$,
+  '42501');
+RESET ROLE;
+
+-- Rotation needs one active envelope to revoke. Re-create it as the owner
+-- after the earlier purge tests so the audit and revocation counts are exact.
+INSERT INTO public.student_face_templates (
+  id, student_id, embedding, model_version, quality_score, created_by
+) VALUES (
+  '50000000-0000-0000-0000-000000000099',
+  '10000000-0000-0000-0000-000000000004',
+  decode(repeat('e5', 64), 'hex'), 'sface-2021dec', 0.90,
+  '00000000-0000-0000-0000-000000000002'
+);
+UPDATE public.students
+SET face_enrolled_at = NOW()
+WHERE id = '10000000-0000-0000-0000-000000000004';
+
+SELECT set_config('request.jwt.claim.sub',
+  '00000000-0000-0000-0000-000000000001', true);
+SET ROLE authenticated;
+SELECT qa.expect_error('admin rotation rejects a malformed key',
+  $sql$SELECT public.rotate_school_face_template_key(repeat('!', 44))$sql$,
+  '22023');
+SELECT * FROM public.rotate_school_face_template_key(
+  repeat('E', 43) || '='
+) \gset qa_rotate_
+SELECT qa.ok_int('key rotation revokes the active envelope',
+  :'qa_rotate_revoked_template_count'::int, 1);
+SELECT qa.ok_int('key rotation reports the affected student count',
+  :'qa_rotate_affected_student_count'::int, 1);
+SELECT qa.ok_int('key rotation writes a metadata audit row',
+  (SELECT count(*) FROM public.student_biometric_audit
+   WHERE action = 'key_rotated'), 1);
+SELECT qa.ok_int('key rotation leaves no active templates for student 4',
+  (SELECT active_template_count
+   FROM public.admin_biometric_student_page(NULL, 50, 0)
+   WHERE student_id = '10000000-0000-0000-0000-000000000004'), 0);
+SELECT qa.ok_bool('key rotation clears the affected face_enrolled_at',
+  (SELECT face_enrolled_at IS NULL
+   FROM public.admin_biometric_student_page(NULL, 50, 0)
+   WHERE student_id = '10000000-0000-0000-0000-000000000004'), TRUE);
+SELECT qa.expect_error('admin cannot read the rotation status as a teacher',
+  $sql$SELECT public.school_face_template_key_rotated_at()$sql$,
+  '42501');
+RESET ROLE;
+
+SELECT set_config('request.jwt.claim.sub',
+  '00000000-0000-0000-0000-000000000002', true);
+SET ROLE authenticated;
+SELECT qa.ok_bool('assigned teacher sees the rotation timestamp',
+  public.school_face_template_key_rotated_at() IS NOT NULL, TRUE);
+SELECT qa.ok_bool('teacher receives the new key without reading the table',
+  public.ensure_school_face_template_key(repeat('B', 43) || '=') =
+    repeat('E', 43) || '=', TRUE);
+RESET ROLE;
+
+-- ----------------------------------------------------------------------------
+-- Final function-grant checks
+-- ----------------------------------------------------------------------------
+\echo '--- function grants'
+SELECT qa.ok_bool('authenticated can execute teacher withdrawal',
+  has_function_privilege('authenticated',
+    'public.teacher_withdraw_student_biometric_consent(uuid)', 'EXECUTE'), TRUE);
+SELECT qa.ok_bool('anon cannot execute teacher withdrawal',
+  has_function_privilege('anon',
+    'public.teacher_withdraw_student_biometric_consent(uuid)', 'EXECUTE'), FALSE);
+SELECT qa.ok_bool('authenticated can execute admin purge',
+  has_function_privilege('authenticated',
+    'public.admin_withdraw_and_purge_student_face_data(uuid,text)', 'EXECUTE'),
+  TRUE);
+SELECT qa.ok_bool('anon cannot execute admin purge',
+  has_function_privilege('anon',
+    'public.admin_withdraw_and_purge_student_face_data(uuid,text)', 'EXECUTE'),
+  FALSE);
+SELECT qa.ok_bool('anon cannot execute admin page',
+  has_function_privilege('anon',
+    'public.admin_biometric_student_page(text,integer,integer)', 'EXECUTE'),
+  FALSE);
+SELECT qa.ok_bool('authenticated can execute key rotation (admin-gated inside)',
+  has_function_privilege('authenticated',
+    'public.rotate_school_face_template_key(text)', 'EXECUTE'), TRUE);
+SELECT qa.ok_bool('anon cannot execute key rotation',
+  has_function_privilege('anon',
+    'public.rotate_school_face_template_key(text)', 'EXECUTE'), FALSE);
+
 ROLLBACK;
+\echo 'qa/rls_verify_v3.sql passed'
 

@@ -36,6 +36,10 @@ class SyncResult {
   final NetworkTransport transport;
   final String? error;
 
+  /// A non-fatal user-facing warning, for example that the school key was
+  /// rotated and affected students must enrol their faces again.
+  final String? notice;
+
   const SyncResult({
     required this.uploadedCount,
     required this.remainingPendingCount,
@@ -43,6 +47,7 @@ class SyncResult {
     required this.success,
     required this.transport,
     this.error,
+    this.notice,
   });
 }
 
@@ -69,6 +74,7 @@ class SyncEngineService {
   bool _isSyncing = false;
   bool _syncRequestedWhileBusy = false;
   bool _disposed = false;
+  String? _faceTemplateNotice;
   void Function(SyncResult result)? _onAutoSyncComplete;
 
   SyncEngineService(
@@ -352,6 +358,7 @@ class SyncEngineService {
         success: pendingWork == 0 && errors.isEmpty,
         transport: transport,
         error: errors.isEmpty ? null : errors.join('; '),
+        notice: _takeFaceTemplateNotice(),
       );
     } catch (error) {
       final remaining = await _localDb.getPendingSyncCount();
@@ -770,9 +777,32 @@ class SyncEngineService {
     if (canonical is! String || canonical.isEmpty) {
       throw StateError('The school did not return a face-template key.');
     }
-    if (canonical != localKey) {
-      await _localDb.adoptFaceTemplateKey(canonical);
+    if (canonical == localKey) return;
+
+    final rotatedAt = await _supabase
+        .rpc(
+          'school_face_template_key_rotated_at',
+        )
+        .timeout(const Duration(seconds: 15));
+    if (rotatedAt != null) {
+      final result =
+          await _localDb.handleSchoolFaceTemplateKeyRotation(canonical);
+      if (result.needsReEnrolment) {
+        _faceTemplateNotice = 'The school face-template key was rotated. '
+            '${result.affectedStudentCount} student(s) must re-enrol their face.';
+      }
+      return;
     }
+
+    // No administrator rotation: this is the first device adopting the school
+    // key, so existing local templates can be re-encrypted safely.
+    await _localDb.adoptFaceTemplateKey(canonical);
+  }
+
+  String? _takeFaceTemplateNotice() {
+    final notice = _faceTemplateNotice;
+    _faceTemplateNotice = null;
+    return notice;
   }
 
   FaceTemplate _faceTemplateFromServerRow(Map<String, dynamic> row) {
