@@ -4,6 +4,7 @@ import 'package:uuid/uuid.dart';
 import '../models/attendance_models.dart';
 import 'face_template_encryption_service.dart';
 import 'face_template_cache.dart';
+import 'face_matching_service.dart';
 import 'face_verification_config.dart';
 import 'student_roster.dart';
 import 'session_ids.dart';
@@ -23,7 +24,7 @@ class FaceTemplateKeyRotationResult {
 
 class LocalDatabaseService {
   static const _dbName = 'lecture_guard_v1.db';
-  static const _dbVersion = 15;
+  static const _dbVersion = 16;
 
   final DatabaseFactory _databaseFactory;
   final String? _databasePath;
@@ -403,6 +404,7 @@ class LocalDatabaseService {
             'face_template_retention_months': 12,
           });
           await _createPassModeSettingsTable(db);
+          await _createFaceAttemptStateTable(db);
 
           await db.execute(
             'CREATE INDEX idx_students_alpha ON students(last_name COLLATE NOCASE, first_name COLLATE NOCASE);',
@@ -663,6 +665,9 @@ class LocalDatabaseService {
               column: 'identity_mode',
               definition: "TEXT NOT NULL DEFAULT 'teacher_attested'",
             );
+          }
+          if (oldVersion < 16) {
+            await _createFaceAttemptStateTable(db);
           }
         },
       ),
@@ -1859,6 +1864,66 @@ class LocalDatabaseService {
       'school_settings',
       settings.toSqliteMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// Persists only the failed-comparison count and absolute cooldown deadline.
+  /// No embedding, image, score or PIN is stored here.
+  Future<void> _createFaceAttemptStateTable(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS face_attempt_state (
+        student_id TEXT PRIMARY KEY REFERENCES students(id) ON DELETE CASCADE,
+        failed_attempts INTEGER NOT NULL DEFAULT 0,
+        locked_until TEXT
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_face_attempt_locked_until ON face_attempt_state(locked_until);',
+    );
+  }
+
+  Future<Map<String, FaceAttemptSnapshot>> getFaceAttemptStates() async {
+    final rows = await (await database).query('face_attempt_state');
+    return {
+      for (final row in rows)
+        row['student_id'] as String: FaceAttemptSnapshot(
+          failedAttempts: row['failed_attempts'] as int,
+          lockedUntil: row['locked_until'] == null
+              ? null
+              : DateTime.parse(row['locked_until'] as String).toUtc(),
+        ),
+    };
+  }
+
+  Future<void> saveFaceAttemptState({
+    required String studentId,
+    required int failedAttempts,
+    DateTime? lockedUntil,
+  }) async {
+    await (await database).insert(
+      'face_attempt_state',
+      {
+        'student_id': studentId,
+        'failed_attempts': failedAttempts,
+        'locked_until': lockedUntil?.toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> deleteFaceAttemptState(String studentId) async {
+    await (await database).delete(
+      'face_attempt_state',
+      where: 'student_id = ?',
+      whereArgs: [studentId],
+    );
+  }
+
+  Future<void> pruneExpiredFaceAttemptStates(DateTime now) async {
+    await (await database).delete(
+      'face_attempt_state',
+      where: 'locked_until IS NOT NULL AND locked_until <= ?',
+      whereArgs: [now.toUtc().toIso8601String()],
     );
   }
 

@@ -154,7 +154,7 @@ void main() {
     });
 
     final db = await service.database;
-    expect(await db.getVersion(), 15);
+    expect(await db.getVersion(), 16);
     final studentColumns = await db.rawQuery('PRAGMA table_info(students);');
     final studentColumnNames =
         studentColumns.map((column) => column['name']).toList();

@@ -175,15 +175,40 @@ void main() {
       expect(tracker.statusFor('student-a').failedAttempts, 0);
     });
 
-    test('clear resets every student', () {
-      final tracker = FaceAttemptTracker(config: config);
-
+    test('a snapshot restores the failed count and cooldown', () {
+      var now = DateTime.utc(2026, 11, 30, 9);
+      final tracker = FaceAttemptTracker(config: config, clock: () => now);
       tracker.registerFailure('student-a');
-      tracker.registerFailure('student-b');
-      tracker.clear();
+      final snapshot = tracker.snapshotFor('student-a');
+      expect(snapshot?.failedAttempts, 1);
+      expect(snapshot?.lockedUntil, isNull);
 
-      expect(tracker.statusFor('student-a').failedAttempts, 0);
-      expect(tracker.statusFor('student-b').failedAttempts, 0);
+      final restored = FaceAttemptTracker(
+        config: config,
+        clock: () => now,
+      )..restore({'student-a': snapshot!});
+      expect(restored.statusFor('student-a').attemptsRemaining, 2);
+    });
+
+    test('a persisted cooldown survives a new tracker instance', () {
+      var now = DateTime.utc(2026, 11, 30, 9);
+      final tracker = FaceAttemptTracker(config: config, clock: () => now);
+      tracker.registerFailure('student-a');
+      tracker.registerFailure('student-a');
+      tracker.registerFailure('student-a');
+      final snapshot = tracker.snapshotFor('student-a')!;
+      expect(snapshot.lockedUntil, isNotNull);
+
+      final restored = FaceAttemptTracker(
+        config: config,
+        clock: () => now,
+      )..restore({'student-a': snapshot});
+      final status = restored.statusFor('student-a');
+      expect(status.lockedOut, isTrue);
+      expect(status.cooldownRemaining, const Duration(minutes: 2));
+
+      now = now.add(const Duration(minutes: 2));
+      expect(restored.statusFor('student-a').lockedOut, isFalse);
     });
   });
 }

@@ -202,6 +202,7 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
   final FaceMatchingService _faceMatching;
   final FaceAttemptTracker _faceAttempts;
   final Future<bool> Function() _faceModelInstalled;
+  final DateTime Function() _clock;
   final FaceTemplateCache _faceTemplates = FaceTemplateCache();
   late final Future<void> initialization;
   bool _disposed = false;
@@ -222,6 +223,7 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
         _faceMatching = FaceMatchingService(faceVerificationConfig),
         _faceModelInstalled =
             faceModelInstalled ?? FaceModelAvailability().isInstalled,
+        _clock = clock,
         _faceAttempts = FaceAttemptTracker(
           config: faceVerificationConfig,
           clock: clock,
@@ -239,7 +241,6 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     _disposed = true;
     _faceLoadToken++;
     _faceTemplates.clear();
-    _faceAttempts.clear();
     super.dispose();
   }
 
@@ -250,6 +251,8 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     final pendingCount = await _db.getPendingSyncCount();
     final settings = await _db.getSchoolSettings();
     final passModeSettings = await _db.getPassModeSettings();
+    await _db.pruneExpiredFaceAttemptStates(_clock());
+    _faceAttempts.restore(await _db.getFaceAttemptStates());
     var faceModelInstalled = false;
     try {
       faceModelInstalled = await _faceModelInstalled();
@@ -989,7 +992,6 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
   /// another lecture's templates in memory.
   Future<void> _loadFaceTemplatesForRoster(List<Student> roster) async {
     final loadToken = ++_faceLoadToken;
-    _faceAttempts.clear();
     if (roster.isEmpty) {
       _faceTemplates.clear();
       _setState((current) => current.copyWith(
@@ -1032,11 +1034,10 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     await _loadFaceTemplatesForRoster(state.roster);
   }
 
-  /// Drops decrypted templates and per-session attempt counters.
+  /// Drops decrypted templates. Persisted attempt/cooldown state is retained.
   void _releaseFaceTemplates() {
     _faceLoadToken++;
     _faceTemplates.clear();
-    _faceAttempts.clear();
     _setState((current) => current.copyWith(
           faceTemplateCount: 0,
           unreadableFaceTemplateCount: 0,
@@ -1115,7 +1116,6 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     if (validationError != null) throw StateError(validationError);
     _faceLoadToken++;
     _faceTemplates.clear();
-    _faceAttempts.clear();
     await _db.cacheLectureRoster(lecture, students);
     final alphabetical = await _db.getAlphabeticalRoster(lecture.id);
     final now = DateTime.now();
@@ -1286,6 +1286,11 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     }
     if (!decision.accepted) {
       final failure = _faceAttempts.registerFailure(student.id);
+      await _db.saveFaceAttemptState(
+        studentId: student.id,
+        failedAttempts: failure.failedAttempts,
+        lockedUntil: failure.lockedUntil,
+      );
       final remaining = failure.attemptsRemaining;
       final message = failure.lockedOut
           ? 'Face did not match. Ask your lecturer to verify you.'
@@ -1301,6 +1306,7 @@ class LectureSessionNotifier extends StateNotifier<SessionState> {
     }
 
     _faceAttempts.registerSuccess(student.id);
+    await _db.deleteFaceAttemptState(student.id);
     final now = DateTime.now();
     final elapsedMinutes = now.difference(session.startedAt).inMinutes;
     final status = elapsedMinutes > lecture.lateGraceMinutes

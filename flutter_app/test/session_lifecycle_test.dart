@@ -382,6 +382,75 @@ void main() {
     sync.dispose();
   });
 
+  test('failed face attempts survive a notifier restart', () async {
+    final firstSync = _OfflineSyncEngine(database);
+    final firstNotifier = LectureSessionNotifier(
+      database,
+      BiometricService(),
+      firstSync,
+      currentUserId: () => lecture.teacherId,
+    );
+    await firstNotifier.initialization;
+    await firstNotifier.restoreActiveSession(lecture.teacherId);
+    final templateEmbedding = List<double>.generate(
+      128,
+      (index) => index == 0 ? 1.0 : 0.0,
+    );
+    await database.saveFaceTemplate(
+      id: 'template-restart-attempts',
+      studentId: studentTwo.id,
+      embedding: encodeFaceEmbedding(templateEmbedding),
+      modelVersion: faceEmbeddingModelVersion,
+      createdBy: lecture.teacherId,
+    );
+    await firstNotifier.refreshFaceTemplates();
+    final wrongEmbedding = List<double>.generate(
+      128,
+      (index) => index == 1 ? 1.0 : 0.0,
+    );
+
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final result = await firstNotifier.checkInStudentWithFaceMatch(
+        student: studentTwo,
+        liveEmbedding: wrongEmbedding,
+      );
+      expect(result.failureCode, 'no_match');
+    }
+    expect(
+      (await database.getFaceAttemptStates())[studentTwo.id]?.failedAttempts,
+      2,
+    );
+
+    // Dispose the notifier and sync engine to model a force-kill, then create a
+    // fresh app session against the same SQLite database.
+    firstNotifier.dispose();
+    firstSync.dispose();
+    final secondSync = _OfflineSyncEngine(database);
+    final secondNotifier = LectureSessionNotifier(
+      database,
+      BiometricService(),
+      secondSync,
+      currentUserId: () => lecture.teacherId,
+    );
+    await secondNotifier.initialization;
+    await secondNotifier.restoreActiveSession(lecture.teacherId);
+
+    final third = await secondNotifier.checkInStudentWithFaceMatch(
+      student: studentTwo,
+      liveEmbedding: wrongEmbedding,
+    );
+    expect(third.failureCode, 'no_match');
+    expect(third.attemptsRemaining, 0);
+    final locked = await secondNotifier.checkInStudentWithFaceMatch(
+      student: studentTwo,
+      liveEmbedding: templateEmbedding,
+    );
+    expect(locked.failureCode, 'cooldown');
+    expect(locked.cooldownRemaining, isNotNull);
+    secondNotifier.dispose();
+    secondSync.dispose();
+  });
+
   test('quick scan identifies and checks in a unique face match', () async {
     final sync = _OfflineSyncEngine(database);
     final notifier = LectureSessionNotifier(

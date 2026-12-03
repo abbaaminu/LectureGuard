@@ -188,12 +188,27 @@ class FaceAttemptStatus {
   final int attemptsRemaining;
   final bool lockedOut;
   final Duration cooldownRemaining;
+  final DateTime? lockedUntil;
 
   const FaceAttemptStatus({
     required this.failedAttempts,
     required this.attemptsRemaining,
     required this.lockedOut,
     required this.cooldownRemaining,
+    this.lockedUntil,
+  });
+}
+
+/// Persisted subset of an attempt record. The tracker itself remains a pure
+/// in-memory state machine; the database layer stores these snapshots so a
+/// force-kill cannot reset the counter or cooldown.
+class FaceAttemptSnapshot {
+  final int failedAttempts;
+  final DateTime? lockedUntil;
+
+  const FaceAttemptSnapshot({
+    required this.failedAttempts,
+    this.lockedUntil,
   });
 }
 
@@ -202,10 +217,11 @@ class _FaceAttemptRecord {
   DateTime? lockedUntil;
 }
 
-/// Enforces the 3-strikes rule without touching persistent storage.
+/// Enforces the 3-strikes rule. The caller persists snapshots to SQLite.
 ///
-/// The tracker belongs to the active session and is cleared when Pass Mode ends.
-/// It does not persist across app restarts.
+/// The tracker belongs to the active session and is cleared when Pass Mode ends,
+/// but [snapshotFor] lets the database keep the failed count and cooldown across
+/// process death. It does not store an embedding, image or PIN.
 class FaceAttemptTracker {
   final FaceVerificationConfig config;
   final DateTime Function() _clock;
@@ -230,6 +246,7 @@ class FaceAttemptTracker {
           attemptsRemaining: 0,
           lockedOut: true,
           cooldownRemaining: lockedUntil.difference(now),
+          lockedUntil: lockedUntil,
         );
       }
       _records.remove(studentId);
@@ -255,6 +272,30 @@ class FaceAttemptTracker {
 
   void registerSuccess(String studentId) {
     _records.remove(studentId);
+  }
+
+  /// Returns the persisted subset of a student's state, or null when no
+  /// failure remains. Expired cooldowns are pruned by [statusFor] first.
+  FaceAttemptSnapshot? snapshotFor(String studentId) {
+    statusFor(studentId);
+    final record = _records[studentId];
+    if (record == null) return null;
+    return FaceAttemptSnapshot(
+      failedAttempts: record.failures,
+      lockedUntil: record.lockedUntil,
+    );
+  }
+
+  /// Rehydrates counters loaded from SQLite after an app restart.
+  void restore(Map<String, FaceAttemptSnapshot> snapshots) {
+    _records
+      ..clear()
+      ..addEntries(snapshots.entries.map((entry) {
+        final record = _FaceAttemptRecord()
+          ..failures = entry.value.failedAttempts
+          ..lockedUntil = entry.value.lockedUntil;
+        return MapEntry(entry.key, record);
+      }));
   }
 
   void clear() {
