@@ -21,6 +21,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
 
       - uses: subosito/flutter-action@v2
         with:
@@ -28,9 +29,29 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Cache Pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-cache-${{ runner.os }}-${{ hashFiles('flutter_app/pubspec.lock') }}
+          restore-keys: |
+            pub-cache-${{ runner.os }}-
+
       - name: Install Flutter dependencies
         working-directory: flutter_app
-        run: flutter pub get
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if flutter pub get; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep_sec=$((attempt * 15))
+              echo "::warning::flutter pub get attempt $attempt failed. Retrying in ${sleep_sec}s..."
+              sleep "$sleep_sec"
+            fi
+          done
+          exit 1
 
       - name: Analyze Flutter app
         working-directory: flutter_app
@@ -111,7 +132,20 @@ jobs:
           # On a tag push the build must be signed with the upload key; the
           # script fails instead of producing a debug-signed APK.
           REQUIRE_RELEASE_SIGNING: ${{ startsWith(github.ref, 'refs/tags/') }}
-        run: bash tool/build_release_apks.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if bash tool/build_release_apks.sh; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep_sec=$((attempt * 20))
+              echo "::warning::Release APK build attempt $attempt failed (possible Maven 429 rate limit). Retrying in ${sleep_sec}s..."
+              sleep "$sleep_sec"
+            fi
+          done
+          exit 1
 
       - name: Upload release APK artifact
         uses: actions/upload-artifact@v4
