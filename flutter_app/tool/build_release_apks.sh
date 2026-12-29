@@ -8,7 +8,7 @@
 # Exactly ONE artifact is published: the universal app-release.apk. Per-ABI
 # split APKs are no longer built, and copies left behind by an older
 # --split-per-abi run are deleted. Their offset versionCodes (2002/3002/4002)
-# look like a downgrade next to the universal APK's versionCode (2), so Android
+# look like a downgrade next to the universal APK's versionCode (3), so Android
 # rejects the switch with "App not installed" and the install loses its data.
 #
 # Supabase credentials come from the environment (CI passes SUPABASE_URL and
@@ -29,6 +29,8 @@ cd "$APP_DIR"
 OUT="build/app/outputs/flutter-apk"
 UNIVERSAL_APK="$OUT/app-release.apk"
 CHECKSUMS="$OUT/SHA256SUMS.txt"
+PUBSPEC="pubspec.yaml"
+LAST_VERSION_CODE="tool/last_version_code.txt"
 KEY_PROPERTIES="android/key.properties"
 # storeFile in key.properties is resolved relative to android/app (the Gradle
 # module directory), not the Flutter project root.
@@ -52,6 +54,32 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+# Flutter derives versionCode from the build number in pubspec.yaml
+# (version: x.y.z+N). Never allow a release build to reuse or lower N.
+if [[ "$VERIFY_ONLY" != true ]]; then
+  version_line=$(sed -n 's/^version:[[:space:]]*//p' "$PUBSPEC" | head -n 1)
+  if [[ ! "$version_line" =~ ^[^+]+\+[0-9]+$ ]]; then
+    echo "error: $PUBSPEC must use version: x.y.z+N with an integer build number." >&2
+    exit 1
+  fi
+  build_number=${version_line##*+}
+  if [[ ! -f "$LAST_VERSION_CODE" ]]; then
+    echo "error: $LAST_VERSION_CODE is missing." >&2
+    exit 1
+  fi
+  last_version_code=$(tr -d '[:space:]' <"$LAST_VERSION_CODE")
+  if [[ ! "$last_version_code" =~ ^[0-9]+$ ]]; then
+    echo "error: $LAST_VERSION_CODE must contain one integer." >&2
+    exit 1
+  fi
+  if (( 10#$build_number <= 10#$last_version_code )); then
+    echo "error: pubspec build number $build_number is not greater than $LAST_VERSION_CODE ($last_version_code)." >&2
+    echo "       Bump version: x.y.z+N in $PUBSPEC before building." >&2
+    exit 1
+  fi
+  echo "==> versionCode guard: $build_number > $last_version_code"
+fi
 
 read_property() {
   local key=$1 file=$2 value
@@ -234,6 +262,12 @@ if [[ ${#leftovers[@]} -gt 0 ]]; then
   printf '       %s\n' "${leftovers[@]##*/}" >&2
   echo "       Only $name may be published." >&2
   exit 1
+fi
+
+# Record the build number only after the build, signing, alignment and checksum
+# checks all succeeded. A failed release build never advances the guard.
+if [[ "$VERIFY_ONLY" != true ]]; then
+  printf '%s\n' "$build_number" >"$LAST_VERSION_CODE"
 fi
 
 echo

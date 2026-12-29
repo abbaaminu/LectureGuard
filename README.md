@@ -462,7 +462,7 @@ and `apksigner verify`, prints the signer and writes
 APKs (`app-arm64-v8a-release.apk`, `app-armeabi-v7a-release.apk`,
 `app-x86_64-release.apk`) are no longer built, and copies left in the output
 directory by an older `--split-per-abi` run are deleted: Flutter offsets their
-`versionCode` (2002/3002/4002 against 2 for the universal APK), so switching
+`versionCode` (2002/3002/4002 against 3 for the universal APK), so switching
 between them reads as a downgrade to Android and the install fails. The build
 also fails when the APK is unsigned, misaligned or missing the v1 (JAR)
 signature — the checks that decide whether an OEM package installer accepts the
@@ -508,7 +508,9 @@ If Android still refuses the file:
 2. **`INSTALL_FAILED_UPDATE_INCOMPATIBLE` / "App not installed" over an existing
    copy** — a LectureGuard build signed with a different key is already on the
    device: an older debug-key sideload, or a build from before the upload key was
-   configured. End any running session, then remove it once:
+   configured. End any running session, then **sync pending attendance first**.
+   Uninstalling deletes unsynced local records, so confirm the pending queue has
+   synced before continuing. Remove it once:
    `adb uninstall com.lectureguard.lecture_guard` (or Settings → Apps →
    LectureGuard → Uninstall) and install `app-release.apk` again. Local data
    under the app id is removed with it; synced rows stay in Supabase.
