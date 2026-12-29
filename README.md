@@ -478,6 +478,27 @@ Pass `--require-release-signing` (the CI workflow sets this automatically on
 `v*` tag pushes) to make a missing `android/key.properties`, an unreadable
 keystore or a debug-signed APK a hard build failure.
 
+Check the APK against the install invariants before copying it to a phone
+(applicationId, not debuggable, `arm64-v8a` + `armeabi-v7a` present, versionCode,
+`zipalign`, valid v1+v2 signature, signing key):
+
+```powershell
+bash tool/check_install_readiness.sh --post-build
+```
+
+`tool/last_version_code.txt` records the build number of the last successful
+build: `build_release_apks.sh` refuses to build unless `version: x.y.z+N` is
+greater than it, and rewrites it to N once the build, signing, alignment and
+checksum checks have all passed — commit that change with the release. Because
+the APK the build just produced therefore carries
+`versionCode == last_version_code.txt`, pass `--post-build` when checking it
+(that relaxes the versionCode test from the strict `>` of a plain run to `>=`);
+an APK older than the recorded number fails either way. `--verify-only` builds
+nothing, so it leaves `last_version_code.txt` untouched. CI runs the same
+command after the build and before the artifact is uploaded, with
+`REQUIRE_RELEASE_SIGNING=true` on `v*` tag pushes so a debug-signed APK fails
+instead of being published.
+
 `apksigner verify -v` only validates the v1 signature when the SDK range being
 checked includes an API level below 24, so pass `--min-sdk-version 21` when you
 run it by hand — without it a correctly v1+v2+v3 signed APK still reports

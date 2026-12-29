@@ -1,5 +1,21 @@
 #!/usr/bin/env bash
 # Check one APK for the package/install invariants that can be verified offline.
+#
+#   tool/check_install_readiness.sh                 # gate before a build/publish
+#   tool/check_install_readiness.sh --post-build    # verify the APK just built
+#   tool/check_install_readiness.sh --apk=PATH      # check another copy
+#
+# --require-release-signing (or REQUIRE_RELEASE_SIGNING=true, the same contract
+# build_release_apks.sh honours) turns a debug-signed APK into a hard failure;
+# CI sets it on tag pushes.
+#
+# The versionCode rule follows build_release_apks.sh: that script writes the
+# build number to tool/last_version_code.txt only after the build, signature,
+# alignment and checksum checks succeed, so the APK it just produced carries
+# versionCode == last_version_code.txt. A plain run therefore requires
+# versionCode > recorded (it must be newer than anything already recorded);
+# --post-build relaxes that to >= so the APK from the build that just ran can be
+# verified. An APK older than the recorded number always fails either way.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -8,13 +24,15 @@ cd "$APP_DIR"
 
 APK="build/app/outputs/flutter-apk/app-release.apk"
 LAST_VERSION_CODE="tool/last_version_code.txt"
-REQUIRE_RELEASE_SIGNING=false
+REQUIRE_RELEASE_SIGNING=$(printf '%s' "${REQUIRE_RELEASE_SIGNING:-false}" | tr '[:upper:]' '[:lower:]')
+POST_BUILD=false
 for arg in "$@"; do
   case "$arg" in
     --require-release-signing) REQUIRE_RELEASE_SIGNING=true ;;
+    --post-build) POST_BUILD=true ;;
     --apk=*) APK=${arg#*=} ;;
     -h | --help)
-      echo "usage: bash tool/check_install_readiness.sh [--apk=PATH] [--require-release-signing]"
+      echo "usage: bash tool/check_install_readiness.sh [--apk=PATH] [--require-release-signing] [--post-build]"
       exit 0
       ;;
     *) echo "error: unknown option '$arg'" >&2; exit 64 ;;
@@ -88,8 +106,14 @@ if [[ "$version_code" =~ ^[0-9]+$ && -f "$LAST_VERSION_CODE" ]]; then
   last=$(tr -d '[:space:]' <"$LAST_VERSION_CODE")
   if [[ "$last" =~ ^[0-9]+$ ]] && (( 10#$version_code > 10#$last)); then
     pass "versionCode $version_code is greater than recorded $last"
+  elif [[ "$POST_BUILD" == true && "$last" =~ ^[0-9]+$ ]] && (( 10#$version_code == 10#$last)); then
+    pass "versionCode $version_code matches recorded $last (post-build)"
+  elif [[ "$last" =~ ^[0-9]+$ ]] && (( 10#$version_code < 10#$last )); then
+    fail "versionCode $version_code is not older than recorded $last (stale APK: rebuild with tool/build_release_apks.sh)"
+  elif [[ "$last" =~ ^[0-9]+$ ]]; then
+    fail "versionCode $version_code is greater than recorded $last (pass --post-build to accept versionCode == recorded)"
   else
-    fail "versionCode $version_code is greater than recorded $last"
+    fail "$LAST_VERSION_CODE contains one integer (found '${last:-empty}')"
   fi
 else
   fail "versionCode is numeric and $LAST_VERSION_CODE exists"
